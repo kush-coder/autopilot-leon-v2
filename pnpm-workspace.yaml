@@ -1,0 +1,59 @@
+# Leon setup depends on native/binary packages whose install scripts must run
+packages:
+  - apps/desktop
+
+# Server and browser installs do not need Electron's development dependencies.
+recursiveInstall: false
+
+dangerouslyAllowAllBuilds: true
+
+# Contributors use router API guidance and QMD search workflows.
+skills:
+  dirs:
+    - .agents/skills
+permissions:
+  '@tanstack/react-router':
+    skills:
+      - react-router
+  '@tobilu/qmd':
+    skills:
+      - qmd
+
+# Restore package sources instead of trusting machine-global cached build output.
+sideEffectsCache: false
+
+# Fail early when the active Node.js version does not satisfy package engines
+engineStrict: true
+
+# Keep dependency versions pinned when adding packages
+saveExact: true
+
+# Allow time for newly published dependencies to receive community scrutiny.
+minimumReleaseAge: 2160
+minimumReleaseAgeStrict: true
+
+# Keep the pinned compiler available with matching native builds on every platform.
+minimumReleaseAgeExclude:
+  - tsrs@0.25.0-ts7.1.0-beta
+  - '@tsrs/darwin-arm64@0.25.0-ts7.1.0-beta'
+  - '@tsrs/darwin-x64@0.25.0-ts7.1.0-beta'
+  - '@tsrs/linux-arm64-gnu@0.25.0-ts7.1.0-beta'
+  - '@tsrs/linux-arm64-musl@0.25.0-ts7.1.0-beta'
+  - '@tsrs/linux-x64-gnu@0.25.0-ts7.1.0-beta'
+  - '@tsrs/linux-x64-musl@0.25.0-ts7.1.0-beta'
+  - '@tsrs/win32-arm64@0.25.0-ts7.1.0-beta'
+  - '@tsrs/win32-x64@0.25.0-ts7.1.0-beta'
+
+# Do not let `pnpm run` auto-install dependencies before running scripts
+verifyDepsBeforeRun: false
+
+# Keep pnpm install output readable without cursor manipulation
+reporter: append-only
+
+# Always run install lifecycle scripts, even when dependencies are up to date
+optimisticRepeatInstall: false
+
+# Leon's postinstall setup also maintains runtimes, skills and tool dependencies.
+# Disable the frozen-lockfile fast path for regular installs so setup can run
+# when those sources change, even if the root dependencies remain unchanged.
+preferFrozenLockfile: false

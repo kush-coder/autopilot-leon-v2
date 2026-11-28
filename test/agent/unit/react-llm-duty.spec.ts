@@ -1,0 +1,7560 @@
+import { ToolCompletionReview, ToolConcurrency } from '@/types'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { saveConnection } from '@/core/connections/connection-service'
+import { ConnectionStatus } from '@/core/connections/connection-store'
+import { AuroraMode } from '@/core/aurora/agent-ui-contract'
+import { ToolExecutionState } from '@/core/tool-manager/tool-execution-manager'
+import { TOOL_RESULT_INLINE_MAX_CHARS } from '@/constants'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { LogHelper } from '@/helpers/log-helper'
+import { CONFIG_STATE } from '@/core/config-states/config-state'
+import { EXPERIENCE_PREFIX, ExperienceLoadLimit } from '@/core/experience-manager/experience-manager'
+import { runWithConversationSession } from '@/core/session-manager/session-context'
+import { ConversationSessionManager } from '@/core/session-manager'
+import { ReActLLMDuty } from '@/core/llm-manager/llm-duties/react-llm-duty'
+import Persona from '@/core/llm-manager/persona'
+import { AgentHistoryManager } from '@/core/llm-manager/llm-duties/react-llm-duty/agent-history-manager'
+import { AgentRunBudget, AgentRunDeadlineError } from '@/core/llm-manager/llm-duties/react-llm-duty/agent-run-budget'
+import { AgentSessionState, createEmptyHistoryCompactionProviderState, type AgentConversationState } from '@/core/llm-manager/llm-duties/react-llm-duty/agent-session-state'
+import { ContextStateStore } from '@/core/context-manager/context-state-store'
+import type { MessageLog } from '@/types'
+import { runCompletionAttempt } from '@/core/llm-manager/llm-provider/llm-provider-attempt'
+import { getTurnTimings, runWithTurnTiming, TurnPhase } from '@/core/turn-lifecycle/observability/timing'
+import { prepareCompletionRequest } from '@/core/llm-manager/llm-provider/llm-provider-request'
+import type { PreparedCompletionParams } from '@/core/llm-manager/llm-provider/llm-provider-types'
+import type {
+  AgentCallableFunction,
+  AgentToolCatalog,
+  AgentLoopParams
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-loop'
+import {
+  AGENT_CLARIFICATION_TOOL_NAME,
+  AGENT_CANCELLATION_TOOL_NAME,
+  AGENT_PLAN_TOOL_NAME,
+  AGENT_SKILL_TOOL_NAME,
+  AGENT_TOOLKIT_LOADER_NAME,
+  AGENT_SYSTEM_PROMPT,
+  AgentModelProviderError,
+  AgentModelResponseTimeoutError,
+  buildAgentProgressiveGuidanceSystemPrompt,
+  buildAgentToolCatalog,
+  evaluateAgentToolkitPreloadCost,
+  findHighConfidenceAgentToolSelection,
+  runAgentLoop as runAgentLoopWithCompletionReview
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-loop'
+import {
+  AGENT_PLAN_GUIDANCE,
+  createAgentPlanTool,
+  parseAgentPlan,
+  isAgentPlanComplete
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-plan'
+import { appendAgentRuntimeContext, findDuplicateToolInputMatch } from '@/core/llm-manager/llm-duties/react-llm-duty/agent-helpers'
+import { runToolExecution } from '@/core/llm-manager/llm-duties/react-llm-duty/tool-execution'
+import { emitPlanWidget } from '@/core/llm-manager/llm-duties/react-llm-duty/plan-widget'
+import {
+  createAgentLoopContinuationState,
+  isAgentLoopContinuationStateValid
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-loop-continuation'
+import {
+  buildBoundedToolObservation,
+  prepareAgentModelContext,
+  resolveAgentContextRecoveryTriggerTokens,
+  retainRecentToolImages
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-context-budget'
+import {
+  AGENT_MAX_PARALLEL_TOOL_CALLS,
+  AGENT_TOOL_CALL_WAIT_NOTICE_DELAY_MS,
+  AGENT_TOOL_CALL_DIAGNOSIS_DELAY_MS,
+  AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME,
+  AGENT_REMOTE_PROVIDER_HISTORY_LOGS,
+  CHARS_PER_TOKEN,
+  AGENT_MODEL_RESPONSE_TIMEOUT_MS,
+  AGENT_COMPLETION_REVIEW_TIMEOUT_MS,
+  AGENT_MODEL_RESPONSE_MAX_DURATION_MS
+} from '@/core/llm-manager/llm-duties/react-llm-duty/agent-constants'
+import {
+  LLMDuties,
+  LLMProviders,
+  CompletionFailureKind,
+  ProviderConnectionErrorCode,
+  ProviderRetryReason,
+  InferencePurpose,
+  type AgentToolTranscriptMessage,
+  type ProviderReasoningItem,
+  type OpenAIToolCall,
+  type OpenAITool,
+  type CompletionParams
+} from '@/core/llm-manager/types'
+import { ModelResponseState, type ModelResponseStatus } from '@/core/leon-interface/types'
+import { AURORA_CHOICE_SPEC, AURORA_FORM_SPEC, AURORA_GENERATED_SPEC, AURORA_PRESENTATION_SPEC, AURORA_RETIRED_RESULTS_SPEC } from '../../fixtures/aurora'
+import { isAuroraSpec } from '../../../aurora/src/v2/contracts/answer'
+import { validateGeneratedSurfaces } from '@/core/aurora/generated-validation'
+
+const coreMocks = vi.hoisted(() => ({
+  getFlattenedTools: vi.fn(),
+  getToolFunctions: vi.fn(),
+  needsToolConnection: vi.fn().mockReturnValue(true),
+  resolveToolById: vi.fn(),
+  executeTool: vi.fn(),
+  emitAnswerToChatClients: vi.fn(),
+  emitToChatClients: vi.fn(),
+  prompt: vi.fn(),
+  loadConversationLogs: vi.fn(),
+  consumeLastProviderErrorMessage: vi.fn(),
+  prepareAgentTranscript: vi.fn(async (transcript: AgentToolTranscriptMessage[]) => transcript),
+  getAgentNativeContextWindowTokens: vi.fn<() => Promise<number | undefined>>().mockResolvedValue(undefined)
+}))
+
+vi.mock('@/core/connections/connection-service', () => ({
+  saveConnection: vi.fn(),
+  saveOAuthApplicationSettings: vi.fn()
+}))
+
+vi.mock('@/core', () => ({
+  EXPERIENCE_MANAGER: {
+    list: (): never[] => [],
+    getContext: (): never[] => [],
+    search: (): never[] => [],
+    load: (): null => null,
+    releaseTask: (): void => undefined,
+    recordUse: (): void => undefined
+  },
+  CONVERSATION_LOGGER: { loadContextWindow: coreMocks.loadConversationLogs },
+  PERSONA: {
+    getCompactDutySystemPrompt: (prompt: string): string => prompt
+  },
+  LLM_PROVIDER: {
+    prompt: coreMocks.prompt,
+    consumeLastProviderErrorMessage: coreMocks.consumeLastProviderErrorMessage,
+    prepareAgentTranscript: coreMocks.prepareAgentTranscript,
+    getAgentNativeContextWindowTokens: coreMocks.getAgentNativeContextWindowTokens
+  },
+  BRAIN: {
+    wernicke: (
+      key: string,
+      _fallback: string,
+      values: Record<string, string> = {}
+    ): string => values['{{ message }}'] || key
+  },
+  SOCKET_SERVER: {
+    emitAnswerToChatClients: coreMocks.emitAnswerToChatClients,
+    emitToChatClients: coreMocks.emitToChatClients
+  },
+  TOOL_EXECUTOR: {
+    executeTool: coreMocks.executeTool
+  },
+  TOOLKIT_REGISTRY: {
+    getConnectionTools: (): never[] => [],
+    getConnectionTool: (): Record<string, unknown> => ({
+      toolkit_id: 'example', tool_id: 'account',
+      connection: { methods: { api_key: { settings: { access_token: null } } } }
+    }),
+    needsToolConnection: coreMocks.needsToolConnection,
+    getFlattenedTools: coreMocks.getFlattenedTools,
+    getToolFunctions: coreMocks.getToolFunctions,
+    getToolTelemetryLabel: (
+      _toolkit: string, _tool: string, _function: string,
+      counts: { calls: number, failed: number, durationMs?: number }
+    ): { kind: 'tool', source: 'other', calls: number, failed: number, durationMs?: number } =>
+      ({ kind: 'tool', source: 'other', ...counts }),
+    getToolConcurrency: (): ToolConcurrency => ToolConcurrency.Parallel,
+    resolveToolById: coreMocks.resolveToolById,
+    getToolIconLogo: (): undefined => undefined
+  }
+}))
+
+const CALLABLE_TOOL_NAME = 'test__lookup__run'
+
+it('emits plan replacements with their current display time and a stable message ID', () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+  emitPlanWidget([], null, 'plan-first', false)
+
+  expect(coreMocks.emitAnswerToChatClients).toHaveBeenLastCalledWith(
+    expect.objectContaining({ id: 'plan-first', widget: 'PlanWidget', sentAt: 1_000 })
+  )
+
+  now.mockReturnValue(3_000)
+  emitPlanWidget([], null, 'plan-first', true)
+
+  expect(coreMocks.emitAnswerToChatClients).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      id: 'plan-first', widget: 'PlanWidget', replaceMessageId: 'plan-first', sentAt: 3_000
+    })
+  )
+})
+
+it.each(['success', 'error', 'background', 'throw'])(
+  'reports title and dispatch duration for a %s call to live cards and durable progress',
+  async (outcome) => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1_000)
+    vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    const onProgress = vi.fn()
+    const toolCallTitle = 'Look up the requested value'
+    const displayNames = { toolkitName: 'Test Toolkit', toolName: 'Official Lookup' }
+
+    coreMocks.resolveToolById.mockReturnValue(displayNames)
+
+    const output = outcome === 'background'
+      ? { execution: { id: 'job-1', state: 'running' } }
+      : { value: 42 }
+
+    coreMocks.executeTool.mockImplementationOnce(async (input) => {
+      input.onProgress({ message: 'Working.' })
+      input.onProgress({ key: 'bridges.tools.command_started', message: 'Executing command.' })
+      input.onProgress({
+        key: 'bridges.tools.output_delta', message: 'First line\n',
+        data: { output: 'First line\n' }
+      })
+      input.onProgress({
+        key: 'bridges.tools.command_output_delta', message: 'Second line\n',
+        data: { output: 'Second line\n' }
+      })
+      now.mockReturnValue(2_234)
+
+      if (outcome === 'throw') {
+        input.onProgress({
+          source: 'report', key: 'bridges.tools.download_progress_with_details',
+          message: 'Downloading fixture: 40%.', data: { percentage: 40 }
+        })
+        throw new Error('Worker disconnected.')
+      }
+
+      return {
+        status: outcome === 'error' ? 'error' : 'success',
+        message: 'Result returned.',
+        data: { output }
+      }
+    })
+
+    const execution = runToolExecution(
+      'test', 'lookup', 'run', '{}', {}, undefined, toolCallTitle, onProgress
+    )
+
+    if (outcome === 'throw') {
+      await expect(execution).rejects.toThrow('Worker disconnected.')
+      await expect(execution).rejects.toThrow('Last preparation report (not proof of ongoing work): Downloading fixture: 40%.')
+    } else {
+      await execution
+    }
+
+    const status = outcome === 'error' || outcome === 'throw' ? 'error' : 'success'
+    expect(coreMocks.emitAnswerToChatClients).toHaveBeenCalledWith(expect.objectContaining({
+      toolPhase: 'progress', message: 'Executing command.'
+    }))
+    expect(coreMocks.emitAnswerToChatClients).toHaveBeenCalledWith(expect.objectContaining({
+      toolPhase: 'output_delta', outputDelta: 'Second line\n'
+    }))
+    expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'running', commandOutput: 'First line\n',
+      lastOutputAt: expect.any(Number)
+    }))
+    expect(onProgress).not.toHaveBeenCalledWith(expect.objectContaining({
+      status: 'running', commandOutput: 'First line\nSecond line\n'
+    }))
+    expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+      status,
+      toolCallTitle,
+      ...displayNames,
+      durationMs: 1_234,
+      commandOutput: 'First line\nSecond line\n'
+    }))
+    expect(coreMocks.emitAnswerToChatClients).toHaveBeenLastCalledWith(
+      expect.objectContaining({ toolPhase: 'output', status, toolCallTitle, ...displayNames, durationMs: 1_234 })
+    )
+    expect(onProgress.mock.calls.every(([event]) => event.toolCallTitle === toolCallTitle))
+      .toBe(true)
+    expect(onProgress.mock.calls.every(([event]) =>
+      event.toolkitName === displayNames.toolkitName &&
+      event.toolName === displayNames.toolName
+    )).toBe(true)
+
+    if (outcome === 'background') {
+      const callCount = onProgress.mock.calls.length
+      const input = coreMocks.executeTool.mock.lastCall?.[0]
+      input.onProgress({ message: 'Still working.' })
+      expect(onProgress).toHaveBeenCalledTimes(callCount)
+    }
+
+    coreMocks.resolveToolById.mockReturnValue(null)
+  }
+)
+
+it('reports binary readiness only after actual preparation starts', async () => {
+  const preparationUpdates = vi.fn()
+  const readyReport = {
+    key: 'bridges.tools.binary_ready',
+    message: 'Binary ready.',
+    data: { binary_name: 'fixture' }
+  }
+  const run = async (): Promise<void> => {
+    await runToolExecution(
+      'test',
+      'lookup',
+      'run',
+      '{}',
+      {},
+      undefined,
+      undefined,
+      preparationUpdates
+    )
+  }
+
+  coreMocks.executeTool.mockImplementationOnce(async (input) => {
+    input.onProgress(readyReport)
+
+    return { status: 'success', data: { output: {} } }
+  })
+
+  await run()
+
+  expect(preparationUpdates.mock.calls.some(([event]) => event.preparation)).toBe(false)
+  expect(coreMocks.emitAnswerToChatClients).not.toHaveBeenCalledWith(
+    expect.objectContaining({ toolPhase: 'preparation' })
+  )
+
+  coreMocks.executeTool.mockImplementationOnce(async (input) => {
+    input.onProgress({
+      key: 'bridges.tools.binary_not_found',
+      message: 'Downloading missing binary.',
+      data: { binary_name: 'fixture' }
+    })
+    input.onProgress(readyReport)
+    input.onProgress(readyReport)
+
+    return { status: 'success', data: { output: {} } }
+  })
+
+  await run()
+
+  expect(preparationUpdates).toHaveBeenLastCalledWith(expect.objectContaining({
+    preparation: expect.objectContaining({ status: 'ready' })
+  }))
+
+  expect(coreMocks.emitAnswerToChatClients).toHaveBeenCalledWith(
+    expect.objectContaining({
+      toolPhase: 'preparation',
+      message: 'Downloading missing binary.'
+    })
+  )
+
+  const onProgress = vi.fn()
+  const stream = { id: 'preparing-fixture', state: 'running' }
+  const followUp = new AbortController()
+  const turn = new AbortController()
+  coreMocks.executeTool.mockImplementationOnce(async (input) => {
+    input.onProgress({
+      source: 'report', key: 'bridges.tools.download_progress_with_details',
+      message: 'Downloading fixture: 40%.', data: { percentage: 40 }, stream
+    })
+    followUp.abort(new Error('New owner instructions require reassessment.'))
+
+    return { status: 'success', data: { output: { execution: { ...stream,
+      progress: { message: 'Downloading fixture: 40%.', data: { percentage: 40 } }
+    } } } }
+  })
+  const retained = await runToolExecution(
+    'test', 'lookup', 'run', '{}', {}, undefined, undefined, onProgress,
+    followUp.signal, undefined, turn.signal
+  )
+  expect(retained.executionHandle).toEqual(stream)
+  expect(JSON.parse(retained.execution.observation).execution.progress.data.percentage).toBe(40)
+  expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'running', preparation: {
+    status: 'downloading', detail: 'Downloading fixture: 40%.', executionId: stream.id, completed: 40, total: 100
+  } }))
+  coreMocks.executeTool.mock.lastCall![0].onProgress({
+    source: 'report', message: 'Done.', data: { result: 'Prepared' },
+    stream: { ...stream, state: 'completed' }
+  })
+  expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'success',
+    preparation: expect.objectContaining({ status: 'ready', executionId: stream.id }) }))
+})
+
+it.each(['failure', 'cancellation', 'execution failure'])(
+  'retains truthful preparation state through %s', async (outcome) => {
+    const updates = vi.fn()
+    coreMocks.executeTool.mockImplementationOnce(async (input) => {
+      input.onProgress({ source: 'report', phase: 'preparation', message: 'Preparing files.',
+        data: { percentage: -1 }, stream: { id: 'preparation', state: 'running' } })
+      expect(updates).toHaveBeenLastCalledWith(expect.objectContaining({ preparation: {
+        status: 'preparing', detail: 'Preparing files.', executionId: 'preparation'
+      } }))
+      const files = [
+        { id: 'first/model', fileName: 'model', status: 'downloading', downloadedBytes: 40, totalBytes: 100, etaMs: 1_000 },
+        { id: 'second/model', fileName: 'model', status: 'queued', downloadedBytes: 0, totalBytes: null, etaMs: null }
+      ]
+      input.onProgress({ source: 'report', message: 'File download progress.', downloads: files,
+        stream: { id: 'preparation', state: 'running' } })
+      if (outcome === 'execution failure') {
+        input.onProgress({ source: 'report', message: 'File download progress.',
+          downloads: files.map((file) => ({ ...file, status: 'complete', etaMs: null })),
+          stream: { id: 'preparation', state: 'running' } })
+        input.onProgress({ source: 'report', phase: 'execution', message: 'Files ready.', preparationComplete: true })
+      } else {
+        input.onProgress({ source: 'report', phase: 'execution', message: 'Preparation scope exited.' })
+        expect(updates).toHaveBeenLastCalledWith(expect.objectContaining({
+          preparation: expect.objectContaining({ status: 'downloading' })
+        }))
+      }
+      input.onProgress({ source: 'report', message: 'Stopped.', stream: {
+        id: 'preparation', state: 'failed', ...(outcome === 'cancellation' ? { canceled: true } : {})
+      } })
+
+      return { status: 'error', message: 'Stopped.', data: { output: {} } }
+    })
+    await runToolExecution('test', 'lookup', 'run', '{}', {}, undefined, undefined, updates)
+    expect(updates).toHaveBeenLastCalledWith(expect.objectContaining({ preparation: expect.objectContaining({
+      status: outcome === 'execution failure' ? 'ready' : outcome === 'cancellation' ? 'cancelled' : 'failed',
+      downloads: [
+        expect.objectContaining({ id: 'first/model', status: outcome === 'execution failure' ? 'complete'
+          : outcome === 'cancellation' ? 'cancelled' : 'failed' }),
+        expect.objectContaining({ id: 'second/model', status: outcome === 'execution failure' ? 'complete'
+          : outcome === 'cancellation' ? 'cancelled' : 'failed' })
+      ]
+    }) }))
+  }
+)
+
+it('submits connection secrets without retaining them in the loop transcript', async () => {
+  const secret = 'fixture-connection-secret'
+  const call: OpenAIToolCall = {
+    id: 'connect', type: 'function',
+    function: {
+      name: 'setup_connection',
+      arguments: JSON.stringify({
+        provider: 'example.account', method: 'api_key',
+        credentials: { access_token: secret }
+      })
+    }
+  }
+  const transcript: AgentToolTranscriptMessage[] = []
+  const blocked = {
+    function: callable.qualifiedName, status: 'error',
+    observation: JSON.stringify({
+      connection_required: true, required_connections: ['example.account']
+    })
+  }
+  coreMocks.needsToolConnection.mockReturnValue(true)
+  const callModel = vi.fn()
+    .mockImplementationOnce(async (_messages, tools) => {
+      expect(tools.some((tool: { function: { name: string } }) => tool.function.name === 'setup_connection')).toBe(false)
+      return { toolCalls: [toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'account' })] }
+    })
+    .mockImplementationOnce(async (_messages, tools) => {
+      const setup = tools.find((tool: { function: { name: string } }) => tool.function.name === 'setup_connection')
+      expect(setup.function.parameters.properties.provider.enum).toEqual(['example.account'])
+      return { toolCalls: [call], textContent: '' }
+    })
+    .mockImplementationOnce(async (_messages, tools) => {
+      expect(tools.some((tool: { function: { name: string } }) => tool.function.name === 'setup_connection')).toBe(false)
+      return { textContent: 'Connected.' }
+    })
+  vi.mocked(saveConnection).mockImplementationOnce(async () => {
+    coreMocks.needsToolConnection.mockReturnValue(false)
+    return {
+      status: ConnectionStatus.Connected, provider: 'example.account',
+      auth_type: 'api_key', connected_at: '2026-09-30T00:00:00Z'
+    }
+  })
+
+  const result = await runAgentLoop({
+    transcript, catalog: createCatalog(), callModel,
+    executeFunction: vi.fn().mockResolvedValue({ execution: blocked }),
+    loadAgentSkill: async () => null, maxIterations: 3
+  })
+
+  expect(saveConnection).toHaveBeenCalledWith({
+    provider: 'example.account', auth_type: 'api_key',
+    credentials: { access_token: secret }
+  })
+  expect(JSON.stringify(result)).not.toContain(secret)
+  expect(JSON.stringify(transcript)).toContain('***')
+
+  vi.mocked(saveConnection).mockRejectedValueOnce(new Error(secret))
+  coreMocks.needsToolConnection.mockReturnValue(true)
+  callModel.mockImplementationOnce(async (_messages, tools) => {
+    expect(tools.some((tool: { function: { name: string } }) => tool.function.name === 'setup_connection')).toBe(true)
+    return { toolCalls: [call], textContent: '' }
+  })
+    .mockResolvedValueOnce({ textContent: 'Setup failed.' })
+  const failure = await runAgentLoop({
+    transcript: [], catalog: createCatalog(), callModel,
+    initialExecutionHistory: [blocked],
+    executeFunction: vi.fn(), loadAgentSkill: async () => null, maxIterations: 2
+  })
+  expect(JSON.stringify(failure)).not.toContain(secret)
+  expect(JSON.stringify(failure)).toContain('Connection setup failed')
+})
+
+const callable: AgentCallableFunction = {
+  qualifiedName: 'test.lookup.run',
+  toolkitId: 'test',
+  toolId: 'lookup',
+  functionName: 'run',
+  functionConfig: {
+    description: 'Run a lookup.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' }
+      },
+      required: ['query'],
+      additionalProperties: false
+    }
+  }
+}
+
+function createCatalog(): AgentToolCatalog {
+  return {
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: CALLABLE_TOOL_NAME,
+          description: callable.functionConfig.description,
+          parameters: callable.functionConfig.parameters
+        }
+      }
+    ],
+    functionsByToolName: new Map([[CALLABLE_TOOL_NAME, callable]]),
+    availableToolkitsById: new Map(),
+    loadedToolkitIds: new Set(['test']),
+    loadedToolNames: new Set(['test.lookup']),
+    loadedProgressiveGuidance: new Map()
+  }
+}
+
+function toolCall(
+  id: string,
+  name: string,
+  args: Record<string, unknown>
+): OpenAIToolCall {
+  return {
+    id,
+    type: 'function',
+    function: {
+      name,
+      arguments: JSON.stringify(args)
+    }
+  }
+}
+
+// Existing protocol tests assume their final answers have passed review.
+// Completion-specific tests below exercise the unwrapped loop and reviewer.
+function runAgentLoop(params: AgentLoopParams): ReturnType<typeof runAgentLoopWithCompletionReview> {
+  return runAgentLoopWithCompletionReview({
+    ...params,
+    callModel: (messages, tools, options, state) => options.isCompletionReview
+      ? Promise.resolve({ textContent: JSON.stringify({ status: 'complete', reason: 'The fixture task is complete.' }) })
+      : params.callModel(messages, tools, options, state)
+  })
+}
+
+describe('continuous agent loop', () => {
+  it('settles repeated rejected reads and synthesizes without replaying completed work', async () => {
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName, status: 'success', observation: 'Already inspected.',
+      requestedToolInput: JSON.stringify({ query: 'same' })
+    } }))
+    let calls = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Use the inspected result.' }],
+      catalog: createCatalog(), executeFunction, loadAgentSkill: async () => null,
+      callModel: async (messages, _tools, options) => {
+        calls += 1
+        if (options.isFinalizationAttempt) {
+          expect(messages.some((message) => message.content.includes('Repeated unsuccessful operation'))).toBe(true)
+          return { textContent: 'The inspected result is available; no write was performed.' }
+        }
+        return { toolCalls: [toolCall(`repeat-${calls}`, CALLABLE_TOOL_NAME, {
+          [AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]: `Inspection ${calls}`, query: 'same'
+        })] }
+      }
+    })
+
+    expect(calls).toBe(6)
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(result.executionHistory).toHaveLength(1)
+    expect(result.transcript.filter((message) => message.role === 'tool')).toHaveLength(5)
+    expect(result.answer).toContain('no write was performed')
+  })
+
+  it.each([false, true])('bounds overlapping reads and allows a corrected write when offered: %s', async (correctsCall) => {
+    const outputLogPath = '/tmp/tool-output.log'
+    const reader: AgentCallableFunction = {
+      ...callable,
+      qualifiedName: 'test.lookup.readArtifact',
+      functionName: 'readArtifact',
+      functionConfig: {
+        description: 'Read an artifact range.',
+        read_only: true,
+        parameters: {
+          type: 'object',
+          properties: {
+            outputLogPath: { type: 'string' },
+            options: { type: 'object' }
+          },
+          required: ['outputLogPath']
+        }
+      }
+    }
+    const writer: AgentCallableFunction = {
+      ...callable,
+      qualifiedName: 'test.lookup.write',
+      functionName: 'write',
+      functionConfig: { ...callable.functionConfig, description: 'Write the result.' }
+    }
+    const readName = 'test__lookup__readArtifact'
+    const writeName = 'test__lookup__write'
+    const catalog = createCatalog()
+    catalog.functionsByToolName = new Map([[readName, reader], [writeName, writer]])
+    catalog.tools = [...catalog.functionsByToolName].map(([name, entry]) => ({
+      type: 'function',
+      function: {
+        name,
+        description: entry.functionConfig.description,
+        parameters: entry.functionConfig.parameters
+      }
+    }))
+    const executeFunction = vi.fn(async (entry: AgentCallableFunction, input: string) => ({
+      execution: {
+        function: entry.qualifiedName,
+        status: 'success' as const,
+        observation: entry === reader ? 'Artifact prefix read.' : 'Result written.',
+        requestedToolInput: input
+      }
+    }))
+    let readsEmitted = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Read the artifact prefix and write a summary.' }],
+      catalog,
+      executeFunction,
+      loadAgentSkill: async () => null,
+      callModel: async (_messages, _tools, options, state) => {
+        if (options.isFinalizationAttempt) {
+          return { textContent: 'I read the artifact. The summary is unfinished.' }
+        }
+        if (correctsCall && readsEmitted === 4) {
+          if (state.executionHistory.some((entry) => entry.function === writer.qualifiedName)) {
+            return { textContent: 'I wrote the summary.' }
+          }
+
+          return { toolCalls: [toolCall('write-summary', writeName, { query: 'Artifact summary' })] }
+        }
+
+        readsEmitted += 1
+        return {
+          toolCalls: [toolCall(`read-${readsEmitted}`, readName, {
+            outputLogPath,
+            options: { offset: readsEmitted, maxChars: 3_000 }
+          })]
+        }
+      }
+    })
+
+    expect(result.transcript.some((entry) => entry.content.includes('Repeated unsuccessful operation'))).toBe(true)
+    expect(executeFunction.mock.calls.map(([entry]) => entry.qualifiedName)).toEqual(
+      correctsCall ? [reader.qualifiedName, writer.qualifiedName] : [reader.qualifiedName]
+    )
+    expect(readsEmitted).toBe(correctsCall ? 4 : 5)
+    expect(result.answer).toContain(correctsCall ? 'wrote the summary' : 'summary is unfinished')
+  })
+
+  it('allows a corrected operation after repeated argument rejection', async () => {
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName, status: 'success', observation: 'Corrected lookup completed.'
+    } }))
+    let calls = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Look up the value.' }],
+      catalog: createCatalog(), executeFunction, loadAgentSkill: async () => null,
+      callModel: async () => {
+        calls += 1
+        if (calls <= 3) {
+          return { toolCalls: [toolCall(`invalid-${calls}`, CALLABLE_TOOL_NAME, {})] }
+        }
+        if (calls === 4) {
+          return { toolCalls: [toolCall('corrected', CALLABLE_TOOL_NAME, { query: 'value' })] }
+        }
+        return { textContent: 'The corrected lookup completed.' }
+      }
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(result.executionHistory).toHaveLength(1)
+    expect(result.transcript.some((message) => message.content.includes('Repeated unsuccessful operation'))).toBe(true)
+  })
+
+  it('recovers reasoning-only output exhaustion once without carrying the unfinished reasoning forward', async () => {
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ reasoning: 'Repeated private deliberation.', isTruncated: true })
+      .mockResolvedValueOnce({ textContent: 'Here is the completed answer.' })
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Explain this preference.' }],
+      catalog: createCatalog(), callModel,
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({
+      isRecoveryAttempt: true, isOutputRecoveryAttempt: true,
+      isStallRecoveryAttempt: true, isContextRecoveryAttempt: true
+    })
+    expect(JSON.stringify(result.transcript)).not.toContain('Repeated private deliberation.')
+    expect(result.answer).toBe('Here is the completed answer.')
+  })
+
+  it('explains function selection errors and loads the corrected schema without executing it', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([{
+      toolkitId: 'test', toolkitName: 'Test', toolkitDescription: 'Test discovery.',
+      toolId: 'journal', toolName: 'Journal', toolDescription: 'Read and write a journal.'
+    }])
+    coreMocks.getToolFunctions.mockReturnValue({
+      read: { description: 'Read entries.', parameters: { type: 'object', properties: {} } },
+      write: { description: 'Write entries.', parameters: { type: 'object', properties: {} } }
+    })
+    const catalog = buildAgentToolCatalog()
+    const executeFunction = vi.fn()
+    let calls = 0
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Prepare the journal writer.' }],
+      catalog, executeFunction, loadAgentSkill: async () => null,
+      callModel: async (messages, tools) => {
+        calls += 1
+        if (calls === 1) {
+          return { toolCalls: [toolCall('invalid-selection', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test', tool_id: 'journal.write'
+          })] }
+        }
+        if (calls === 2) {
+          expect(messages.at(-1)?.content).toContain('"tool_id":"journal","functions":["journal.write"]')
+          expect(tools.some((tool) => tool.function.name === 'test__journal__write')).toBe(false)
+          return { toolCalls: [toolCall('correct-selection', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test', tool_id: 'journal', functions: ['journal.write']
+          })] }
+        }
+        expect(tools.some((tool) => tool.function.name === 'test__journal__write')).toBe(true)
+        expect(tools.some((tool) => tool.function.name === 'test__journal__read')).toBe(false)
+        return { textContent: 'The writer is ready.' }
+      }
+    })
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it('accepts bounded native presentations with safe destinations and complete, aligned data', () => {
+    expect(isAuroraSpec(AURORA_PRESENTATION_SPEC)).toBe(true)
+    expect(validateGeneratedSurfaces(AURORA_PRESENTATION_SPEC)).toEqual([])
+    expect(isAuroraSpec(AURORA_RETIRED_RESULTS_SPEC)).toBe(true)
+    expect(validateGeneratedSurfaces(AURORA_RETIRED_RESULTS_SPEC).join('\n')).toContain('retired Results widget')
+    const result = AURORA_RETIRED_RESULTS_SPEC.elements['results']!
+    const table = AURORA_PRESENTATION_SPEC.elements['data-table']!
+    const chart = AURORA_PRESENTATION_SPEC.elements['chart']!
+    const comparison = AURORA_PRESENTATION_SPEC.elements['comparison']!
+    if (result.type !== 'Results' || table.type !== 'DataTable' || chart.type !== 'Chart' || comparison.type !== 'Comparison') {
+      throw new Error('The presentation fixture must cover every native data widget.')
+    }
+
+    const invalid = [
+      { ...result, props: { ...result.props, items: [{ id: 'link', title: 'Unsafe', url: 'javascript:alert(1)' }] } },
+      { ...result, props: { ...result.props, items: [result.props.items[0], result.props.items[0]] } },
+      { ...table, props: { ...table.props, rows: [{ id: 'row', values: { day: 'Monday' } }] } },
+      { ...table, props: { ...table.props, rows: [{ id: 'row', values: { day: 'Monday', minutes: 20, extra: true } }] } },
+      { ...table, props: { ...table.props, rows: Array.from({ length: 129 }, (_, id) => ({ id: String(id), values: { day: 'Monday', minutes: 20 } })) } },
+      { ...comparison, props: { ...comparison.props, options: comparison.props.options.map((option) => ({ ...option, values: {} })) } },
+      { ...chart, props: { ...chart.props, series: [{ label: 'Reading', values: [20] }] } },
+      { ...chart, props: { ...chart.props, kind: 'pie', series: [{ label: 'Reading', values: [20, -35, 25, 45] }] } }
+    ]
+    for (const node of invalid) {
+      expect(isAuroraSpec({ root: 'view', elements: { view: node } })).toBe(false)
+    }
+  })
+
+  it.each([
+    { css: '.panel{color:#abcdef}', html: '<div class="panel"></div>', issue: 'color tokens' },
+    { css: '.panel{background:rebeccapurple}', html: '<div class="panel"></div>', issue: 'color tokens' },
+    { css: '.panel{border:1px solid rgb(20,30,40)}', html: '<div class="panel"></div>', issue: 'color tokens' },
+    { css: '.panel{color:var(--color-primary)}', html: '<div class="panel"></div>', issue: 'Unknown Aurora token' },
+    { css: '.panel{border-radius:var(--radius-lg)}', html: '<div class="panel"></div>', issue: 'Unknown Aurora token' },
+    { css: ':root{--color-accent:var(--color-success)}', html: '<div></div>', issue: 'Do not redefine' },
+    { css: '.panel{color:var(--color-text)!important}', html: '<div class="panel"></div>', issue: 'Remove !important' },
+    { css: '.action{padding:var(--space-sm)}', html: '<button class="action">Continue</button>', issue: 'Do not restyle control' },
+    { css: '', html: '<button style="border-radius:12px">Continue</button>', issue: 'Do not restyle control' },
+    { css: '', html: '<svg><circle fill="red"/></svg>', issue: 'color tokens' },
+    { css: '.panel{font-family:monospace}', html: '<div class="panel"></div>', issue: 'font/line-height token' }
+  ])('returns repairable design diagnostics instead of accepting an invented skin: $css $html', ({ css, html, issue }) => {
+    const spec = structuredClone(AURORA_GENERATED_SPEC)
+    const node = spec.elements['reading']!
+    if (node.type === 'Generated') {
+      node.props.css = css
+      node.props.html = html
+    }
+    expect(validateGeneratedSurfaces(spec).join('\n')).toContain(issue)
+  })
+
+  it('accepts custom geometry, semantic paints, native controls and responsive token-based typography', () => {
+    const spec = structuredClone(AURORA_GENERATED_SPEC)
+    const node = spec.elements['reading']!
+    if (node.type === 'Generated') {
+      node.props.html = '<div class="panel"><button data-variant="primary">Continue</button><svg><defs><mask id="coverage"><rect fill="white" style="stroke:black"/></mask></defs><circle fill="var(--color-accent)"/></svg></div>'
+      node.props.css = '.panel{--progress:45%;width:min(100%,720px);color:var(--color-text);font-size:var(--font-size-md);border-radius:var(--border-radius-lg);background:linear-gradient(90deg,var(--color-accent-soft),transparent)}button{margin-top:var(--space-sm)}'
+    }
+    expect(validateGeneratedSurfaces(spec)).toEqual([])
+  })
+  it('returns generated source diagnostics without executing code and publishes only repaired source', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    const invalid = structuredClone(AURORA_GENERATED_SPEC)
+    const node = invalid.elements['reading']!
+    if (node.type === 'Generated') {
+      node.props.javascript = 'const broken = ;'
+    }
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('load', 'load_ui', {})] })
+      .mockResolvedValueOnce({ toolCalls: [toolCall('check', 'preview_ui', { spec: invalid })] })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(JSON.parse(messages.at(-1)!.content)).toMatchObject({ valid: false, browserRendered: false })
+        expect(onPresentUI).not.toHaveBeenCalled()
+        return { toolCalls: [toolCall('publish-broken', 'present_ui', { spec: invalid })] }
+      })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)!.content).toContain('Visual answer rejected')
+        expect(onPresentUI).not.toHaveBeenCalled()
+        return { toolCalls: [toolCall('check-fixed', 'preview_ui', { spec: AURORA_GENERATED_SPEC })] }
+      })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(JSON.parse(messages.at(-1)!.content)).toMatchObject({ valid: true, browserRendered: false })
+        return { toolCalls: [toolCall('publish', 'present_ui', { preview_id: JSON.parse(messages.at(-1)!.content).preview_id })] }
+      })
+      .mockResolvedValueOnce({ textContent: 'Here is your reading time, with room to explore a goal.' })
+    const result = await runAgentLoop({ transcript: [], catalog: buildAgentToolCatalog(), callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(result.intent).toBe('answer')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith(AURORA_GENERATED_SPEC, 'answer', undefined)
+    const restored = buildAgentToolCatalog(undefined, [], true, [], [], {
+      toolOrder: ['load_ui', 'preview_ui', 'present_ui', AGENT_CLARIFICATION_TOOL_NAME], planTracking: false
+    })
+    expect(restored.tools.map((tool) => tool.function.name)).toEqual(expect.arrayContaining(['present_ui', 'preview_ui']))
+  })
+  it('upgrades visual capabilities when custom source is useful without downgrading an active workflow', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    let generatedContracts: string
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('native', 'load_ui', { mode: AuroraMode.Native })] })
+      .mockImplementationOnce(async (messages, tools) => {
+        expect(messages.at(-1).content).not.toContain('Runtime globals: Aurora')
+        expect(JSON.stringify(tools)).not.toContain('"Generated"')
+        return { toolCalls: [toolCall('bespoke', 'present_ui', { spec: AURORA_GENERATED_SPEC })] }
+      })
+      .mockImplementationOnce(async (messages) => {
+        expect(messages.at(-1).content).toContain('mode generated')
+        expect(onPresentUI).not.toHaveBeenCalled()
+        return { toolCalls: [toolCall('generated', 'load_ui', { mode: AuroraMode.Generated })] }
+      })
+      .mockImplementationOnce(async (messages, tools) => {
+        expect(messages.at(-1).content).toContain('Runtime globals: Aurora')
+        expect(messages.at(-1).content).not.toContain('Do not repeat the spec')
+        generatedContracts = JSON.stringify(tools)
+        return { toolCalls: [toolCall('inputs', 'load_ui', { mode: AuroraMode.Input })] }
+      })
+      .mockImplementationOnce(async (messages, tools) => {
+        expect(JSON.stringify(tools)).toBe(generatedContracts)
+        expect(messages.at(-1).content).toContain('already loaded')
+        expect(messages.at(-1).content).not.toContain('Runtime globals: Aurora')
+        return { toolCalls: [toolCall('check', 'preview_ui', { spec: AURORA_GENERATED_SPEC })] }
+      })
+      .mockImplementationOnce(async (messages) => ({ toolCalls: [toolCall('publish', 'present_ui', {
+        preview_id: JSON.parse(messages.at(-1).content).preview_id
+      })] }))
+      .mockResolvedValueOnce({ textContent: 'You can explore the goal in the chart.' })
+    const result = await runAgentLoop({ transcript: [], catalog: buildAgentToolCatalog(), callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(result.intent).toBe('answer')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith(AURORA_GENERATED_SPEC, 'answer', undefined)
+  })
+
+  it('loads native UI on demand and publishes an approved clarification only after review', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const catalog = buildAgentToolCatalog()
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    let reviewed = false
+    let calls = 0
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Ask me to choose how to start.' }],
+      catalog, onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null,
+      callModel: async (messages, tools, options) => {
+        if (options.isCompletionReview) {
+          expect(onPresentUI).not.toHaveBeenCalled()
+          reviewed = true
+          return { textContent: JSON.stringify({ status: 'complete', reason: 'The owner must choose.' }) }
+        }
+        calls += 1
+        if (calls === 1) {
+          expect(tools.some((tool) => tool.function.name === 'present_ui')).toBe(false)
+          return { toolCalls: [toolCall('load', 'load_ui', { mode: AuroraMode.Native })] }
+        }
+        expect(tools.some((tool) => tool.function.name === 'present_ui')).toBe(true)
+        expect(JSON.stringify(tools)).not.toContain('"Generated"')
+        const presentation = tools.find((tool) => tool.function.name === 'present_ui')!
+        expect(presentation.function.parameters.properties).not.toHaveProperty('spec')
+        expect(presentation.function.parameters.required).toContain('preview_id')
+        const clarification = tools.find((tool) => tool.function.name === AGENT_CLARIFICATION_TOOL_NAME)!
+        expect(clarification.function.parameters.properties).not.toHaveProperty('ui')
+        expect(clarification.function.parameters.properties).toHaveProperty('preview_id')
+        if (calls === 2) {
+          return { toolCalls: [toolCall('stale-question', AGENT_CLARIFICATION_TOOL_NAME, {
+            question: 'How would you like to start?', preview_id: 'expired-preview'
+          })] }
+        }
+        if (calls === 3) {
+          expect(messages.at(-1)!.content).toContain('preview is unavailable')
+          expect(onPresentUI).not.toHaveBeenCalled()
+          return { toolCalls: [toolCall('check-question', 'preview_ui', { spec: AURORA_CHOICE_SPEC })] }
+        }
+        return { toolCalls: [toolCall('ask', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'How would you like to start?', preview_id: JSON.parse(messages.at(-1)!.content).preview_id
+        })] }
+      }
+    })
+    expect(reviewed).toBe(true)
+    expect(result.intent).toBe('clarification')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith(AURORA_CHOICE_SPEC, 'clarification')
+  })
+
+  it('restores visual capabilities and guidance without restoring turn-local previews', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const catalog = buildAgentToolCatalog(undefined, [], true, [], [], {
+      toolOrder: ['load_ui', 'preview_ui', 'present_ui', AGENT_CLARIFICATION_TOOL_NAME],
+      planTracking: false, auroraMode: AuroraMode.Generated
+    })
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('load', 'load_ui', { mode: AuroraMode.Generated })] })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)!.content).toContain('Runtime globals: Aurora')
+        return { toolCalls: [toolCall('stale', 'present_ui', { preview_id: 'expired-preview' })] }
+      })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)!.content).toContain('preview is unavailable')
+        expect(onPresentUI).not.toHaveBeenCalled()
+        return { toolCalls: [toolCall('check', 'preview_ui', { spec: AURORA_GENERATED_SPEC })] }
+      })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => ({
+        toolCalls: [toolCall('publish', 'present_ui', { preview_id: JSON.parse(messages.at(-1)!.content).preview_id })]
+      }))
+      .mockResolvedValueOnce({ textContent: 'Your chart is ready to explore.' })
+    const result = await runAgentLoop({ transcript: [], catalog, callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+
+    expect(result.intent).toBe('answer')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith(AURORA_GENERATED_SPEC, 'answer', undefined)
+  })
+
+  it('reports actionable native schema errors so a required form can be repaired before clarification', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('load', 'load_ui', {})] })
+      .mockResolvedValueOnce({ toolCalls: [toolCall('ask', AGENT_CLARIFICATION_TOOL_NAME, {
+        question: 'What are the project details?',
+        ui: { root: 'form', elements: { form: { type: 'Form', props: {
+          fields: [{ name: 'name', label: 'Project name', type: 'text' }], submitLabel: 'Save'
+        } } } }
+      })] })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)?.content).toContain('/elements/form/props/title: Required property')
+        expect(messages.at(-1)?.content).toContain('/elements/form/props/submitLabel: Unexpected property')
+        expect(onPresentUI).not.toHaveBeenCalled()
+        return { toolCalls: [toolCall('repair', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'What are the project details?', ui: AURORA_FORM_SPEC
+        })] }
+      })
+    const result = await runAgentLoop({ transcript: [], catalog: buildAgentToolCatalog(), callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(result.intent).toBe('clarification')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith(AURORA_FORM_SPEC, 'clarification')
+  })
+
+  it('reviews a native yes/no question without loading a visual toolkit first', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn().mockResolvedValue('confirmation')
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('ask', AGENT_CLARIFICATION_TOOL_NAME, {
+        question: 'May I save the draft?', confirmation: true
+      })] })
+      .mockImplementationOnce(async (_messages, tools, options) => {
+        expect(tools).toEqual([])
+        expect(options.completionReviewIntent).toBe('clarification')
+        expect(onPresentUI).not.toHaveBeenCalled()
+
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'The owner requires approval.' }) }
+      })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Ask me before saving the draft.' }],
+      catalog: buildAgentToolCatalog(), callModel, onPresentUI,
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('clarification')
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith({
+      root: 'input', elements: { input: { type: 'BooleanChoice', props: { title: 'May I save the draft?' } } }
+    }, 'clarification')
+  })
+
+  it.each([
+    { type: 'BooleanChoice', props: { title: 'Keep this idea?' } },
+    AURORA_CHOICE_SPEC.elements['choice']!,
+    { type: 'Choice', props: { title: 'Which ideas?', multiple: true, options: [
+      { value: 'garden', label: 'A garden' }, { value: 'drawing', label: 'A drawing' }
+    ] } },
+    AURORA_FORM_SPEC.elements['project']!
+  ])('loads only input contracts for a required $type clarification', async (input) => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn().mockResolvedValue('surface-one')
+    const catalog = buildAgentToolCatalog()
+    const callModel = vi.fn()
+      .mockImplementationOnce(async (_messages, tools) => {
+        const clarification = tools.find((tool: OpenAITool) => tool.function.name === AGENT_CLARIFICATION_TOOL_NAME)!
+        expect(clarification.function.parameters.properties).not.toHaveProperty('input')
+        return { toolCalls: [toolCall('load', 'load_ui', { mode: AuroraMode.Input })] }
+      })
+      .mockImplementationOnce(async (messages, tools) => {
+        expect(messages.at(-1).content).not.toContain('Runtime globals: Aurora')
+        expect(tools.some((tool: OpenAITool) => tool.function.name === 'present_ui')).toBe(false)
+        return { toolCalls: [toolCall('ask', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'What would you like?', input
+        })] }
+      })
+    const result = await runAgentLoop({ transcript: [], catalog, callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(result.intent).toBe('clarification')
+    expect(onPresentUI).toHaveBeenCalledExactlyOnceWith({ root: 'input', elements: { input } }, 'clarification')
+    const restored = buildAgentToolCatalog(undefined, [], true, [], [], {
+      toolOrder: catalog.tools.map((tool) => tool.function.name), planTracking: false, auroraMode: catalog.auroraMode!
+    })
+    const resumedModel = vi.fn().mockImplementation(async (_messages, tools) => {
+      const clarification = tools.find((tool: OpenAITool) => tool.function.name === AGENT_CLARIFICATION_TOOL_NAME)!
+      expect(clarification.function.parameters.properties).toHaveProperty('input')
+      expect(clarification.function.parameters.properties).not.toHaveProperty('ui')
+      expect(clarification.function.parameters.properties).not.toHaveProperty('preview_id')
+      return { textContent: 'Thank you, I have what I need.' }
+    })
+    await runAgentLoop({ transcript: result.transcript, catalog: restored, callModel: resumedModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(resumedModel).toHaveBeenCalledOnce()
+  })
+
+  it('rejects invalid or competing clarification input instead of silently dropping its widget', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn()
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('load', 'load_ui', { mode: AuroraMode.Input })] })
+      .mockResolvedValueOnce({ toolCalls: [toolCall('invalid', AGENT_CLARIFICATION_TOOL_NAME, {
+        question: 'Choose a pace.', input: { type: 'Choice', props: { title: 'Pace', options: [] } }
+      })] })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)?.content).toContain('Clarification input rejected')
+        return { toolCalls: [toolCall('competing', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'Choose a pace.', input: AURORA_CHOICE_SPEC.elements['choice'], ui: AURORA_CHOICE_SPEC
+        })] }
+      })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)?.content).toContain('provide input or one composed visual, not both')
+        return { toolCalls: [toolCall('open', AGENT_CLARIFICATION_TOOL_NAME, { question: 'What do you have in mind?' })] }
+      })
+    const result = await runAgentLoop({ transcript: [], catalog: buildAgentToolCatalog(), callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(result.intent).toBe('clarification')
+    expect(onPresentUI).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { root: 'script', elements: { script: { type: 'script', props: { src: 'https://example.com/script.js' } } } },
+    { root: 'text', elements: { text: { type: 'Text', props: { text: { $expr: 'window.location' } } } } },
+    { root: 'text', elements: { text: { type: 'Text', props: { text: 'A note' }, events: { press: { action: 'execute' } } } } },
+    { root: 'layout', elements: { layout: { type: 'Stack', props: {}, children: ['layout'] } } }
+  ])('returns invalid UI as a repairable observation without rendering executable content: $root', async (spec) => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const onPresentUI = vi.fn()
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('load', 'load_ui', {})] })
+      .mockResolvedValueOnce({ toolCalls: [toolCall('unsafe', 'present_ui', {
+        spec
+      })] })
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.at(-1)?.content).toContain('Visual answer rejected')
+        return { textContent: 'Here is an ordinary text answer.' }
+      })
+    const result = await runAgentLoop({ transcript: [], catalog: buildAgentToolCatalog(), callModel,
+      onPresentUI, executeFunction: vi.fn(), loadAgentSkill: async () => null })
+    expect(onPresentUI).not.toHaveBeenCalled()
+    expect(result.intent).toBe('answer')
+  })
+
+  it('retains provider failure facts for the owner and the resumed agent', async () => {
+    const diagnostics = {
+      providerEventCount: 2, providerCompleted: false, elapsedMs: 20_000,
+      responseId: 'response-1', requestAcceptedMs: 100,
+      lastProviderEvent: 'tool.running', providerIdleMs: 10_000,
+      failureSummary: 'The provider accepted the request, but no completed response was confirmed.'
+    }
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish the authorized task.' }],
+      catalog: createCatalog(), executeFunction: vi.fn(), loadAgentSkill: async () => null,
+      callModel: vi.fn().mockRejectedValue(new AgentModelProviderError(
+        'Provider interrupted', false, CompletionFailureKind.Provider, diagnostics
+      ))
+    })
+
+    expect(result.intent).toBe('error')
+    expect(result.answer).toContain(diagnostics.failureSummary)
+    expect(result.transcript.at(-1)).toMatchObject({
+      role: 'user', runtimeContext: { providerFailure: diagnostics }
+    })
+  })
+
+  it.each([
+    { recovers: true, retryReason: ProviderRetryReason.ReasoningTimeout, reasoningOnly: true },
+    { recovers: false, retryReason: ProviderRetryReason.ReasoningTimeout, reasoningOnly: true },
+    { recovers: true, retryReason: ProviderRetryReason.Exhausted, reasoningOnly: true },
+    { recovers: false, retryReason: ProviderRetryReason.Exhausted, reasoningOnly: true },
+    { recovers: true, retryReason: ProviderRetryReason.Output, reasoningOnly: false },
+    { recovers: false, retryReason: ProviderRetryReason.Output, reasoningOnly: false }
+  ])('bounds $retryReason recovery at the iteration limit while preserving completed actions (recovers: $recovers)', async ({ recovers, retryReason, reasoningOnly }) => {
+    const timeout = new AgentModelResponseTimeoutError({
+      providerEventCount: 3, providerCompleted: false, elapsedMs: 90_000,
+      reasoningOnly, replaySafe: true, retryReason
+    })
+    const executeFunction = vi.fn().mockResolvedValue({
+      execution: { function: callable.qualifiedName, status: 'success', observation: 'Receipt saved: release-42.' }
+    })
+    const checkpoints: unknown[] = []
+    const onCheckpoint = vi.fn((state) => {
+      checkpoints.push(structuredClone(state))
+    })
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('save-receipt', CALLABLE_TOOL_NAME, { query: 'release' })] })
+      .mockRejectedValueOnce(timeout)
+      .mockImplementationOnce(async (messages, _tools, options) => {
+        expect(options).toMatchObject({ isRecoveryAttempt: true, isStallRecoveryAttempt: true })
+        expect(messages.some((message: AgentToolTranscriptMessage) => message.content.includes('release-42'))).toBe(true)
+        expect(onCheckpoint).toHaveBeenCalledOnce()
+        if (!recovers) {
+          throw timeout
+        }
+
+        return { textContent: 'Receipt saved: release-42.' }
+      })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'The receipt is verified.' }) })
+
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Save the release receipt.' }], catalog: createCatalog(),
+      callModel, executeFunction, onCheckpoint, loadAgentSkill: async () => null,
+      maxIterations: recovers ? 3 : 2
+    })
+
+    expect(result.intent).toBe(recovers ? 'answer' : 'error')
+    expect(callModel).toHaveBeenCalledTimes(recovers ? 4 : 3)
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(result.executionHistory).toHaveLength(1)
+    expect(result.executionHistory[0]?.observation).toContain('release-42')
+    expect(checkpoints[0]).toMatchObject({
+      transcript: expect.arrayContaining([expect.objectContaining({ role: 'tool', content: 'Receipt saved: release-42.' })])
+    })
+  })
+
+  it('recovers from later and consecutive stalls while retaining completed actions', async () => {
+    vi.useFakeTimers()
+
+    const timeout = new AgentModelResponseTimeoutError({
+      providerEventCount: 3, providerCompleted: false, elapsedMs: 30_000,
+      reasoningOnly: true, replaySafe: true, retryReason: ProviderRetryReason.ReasoningTimeout
+    })
+    const firstReceipt = 'Release receipt saved.'
+    const secondReceipt = 'Delivery receipt saved.'
+    const executeFunction = vi.fn()
+      .mockResolvedValueOnce({
+        execution: { function: callable.qualifiedName, status: 'success', observation: firstReceipt }
+      })
+      .mockResolvedValueOnce({
+        execution: { function: callable.qualifiedName, status: 'success', observation: secondReceipt }
+      })
+    const onProgressMessage = vi.fn()
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('release', CALLABLE_TOOL_NAME, { query: 'release' })]
+      })
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('delivery', CALLABLE_TOOL_NAME, { query: 'delivery' })]
+      })
+      .mockRejectedValueOnce(timeout)
+      .mockRejectedValueOnce(timeout)
+      .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+        expect(messages.filter((message) => message.role === 'tool').map((message) => message.content))
+          .toEqual(expect.arrayContaining([firstReceipt, secondReceipt]))
+
+        return { textContent: 'Both receipts are saved.' }
+      })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'Both receipts are verified.' }) })
+
+    try {
+      const pending = runAgentLoopWithCompletionReview({
+        transcript: [{ role: 'user', content: 'Save both receipts.' }],
+        catalog: createCatalog(), callModel, executeFunction, onProgressMessage,
+        loadAgentSkill: async () => null, maxIterations: 5
+      })
+
+      await vi.advanceTimersByTimeAsync(0)
+      expect(callModel).toHaveBeenCalledTimes(5)
+      expect(onProgressMessage).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersToNextTimerAsync()
+
+      const result = await pending
+      expect(result.intent).toBe('answer')
+      expect(result.answer).toBe('Both receipts are saved.')
+      expect(executeFunction).toHaveBeenCalledTimes(2)
+      expect(result.executionHistory.map((execution) => execution.observation)).toEqual([firstReceipt, secondReceipt])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { reasoningOnly: false, replaySafe: true, providerCompleted: false, retryReason: ProviderRetryReason.Exhausted },
+    { reasoningOnly: true, replaySafe: false, providerCompleted: false, retryReason: ProviderRetryReason.Exhausted },
+    { reasoningOnly: true, replaySafe: true, providerCompleted: true, retryReason: ProviderRetryReason.Exhausted },
+    { reasoningOnly: false, replaySafe: false, providerCompleted: false, retryReason: ProviderRetryReason.Output },
+    { reasoningOnly: false, replaySafe: true, providerCompleted: true, retryReason: ProviderRetryReason.Output },
+    { reasoningOnly: false, replaySafe: true, providerCompleted: false, retryReason: ProviderRetryReason.Deadline }
+  ])('does not replay a stall without safe unfinished output: %j', async (evidence) => {
+    const callModel = vi.fn().mockRejectedValue(new AgentModelResponseTimeoutError({
+      providerEventCount: 3, elapsedMs: 90_000,
+      ...evidence
+    }))
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [], catalog: createCatalog(), callModel,
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('error')
+    expect(callModel).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { stop: 'cancellation', retryReason: ProviderRetryReason.Exhausted, reasoningOnly: true },
+    { stop: 'deadline', retryReason: ProviderRetryReason.Exhausted, reasoningOnly: true },
+    { stop: 'cancellation', retryReason: ProviderRetryReason.Output, reasoningOnly: false },
+    { stop: 'deadline', retryReason: ProviderRetryReason.Output, reasoningOnly: false }
+  ])('honors $stop before dispatching $retryReason recovery', async ({ stop, retryReason, reasoningOnly }) => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const budget = new AgentRunBudget(Date.now() + 120_000)
+    const owner = new AbortController()
+    const cancellation = new Error('Stopped by the owner.')
+    const callModel = vi.fn().mockRejectedValue(new AgentModelResponseTimeoutError({
+      providerEventCount: 3, providerCompleted: false, elapsedMs: 90_000,
+      reasoningOnly, replaySafe: true, retryReason
+    }))
+
+    try {
+      const pending = runAgentLoopWithCompletionReview({
+        transcript: [], catalog: createCatalog(), callModel, runBudget: budget, signal: owner.signal,
+        executeFunction: vi.fn(), loadAgentSkill: async () => null,
+        onProgressMessage: () => {
+          if (stop === 'cancellation') {
+            owner.abort(cancellation)
+          } else {
+            clock.mockReturnValue(120_000)
+          }
+        }
+      })
+
+      if (stop === 'cancellation') {
+        await expect(pending).rejects.toBe(cancellation)
+      } else {
+        expect(await pending).toMatchObject({
+          intent: 'error', answer: expect.stringContaining('progress is saved')
+        })
+        expect(budget.isExpired).toBe(true)
+      }
+      expect(callModel).toHaveBeenCalledOnce()
+    } finally {
+      budget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it.each([
+    { diagnostics: {}, explanation: 'The connection to my model provider was interrupted before I could finish.' },
+    {
+      diagnostics: { provider: LLMProviders.OpenAI, connectionErrorCode: ProviderConnectionErrorCode.Unresponsive },
+      explanation: 'My connection to OpenAI stopped responding.'
+    },
+    {
+      diagnostics: { provider: LLMProviders.OpenAI, connectionErrorCode: ProviderConnectionErrorCode.Closing },
+      explanation: 'My connection to OpenAI was interrupted.'
+    },
+    {
+      diagnostics: { provider: LLMProviders.OpenAI, connectionErrorCode: 'ECONNREFUSED' },
+      explanation: 'I could not reach OpenAI.'
+    },
+    {
+      diagnostics: {
+        provider: LLMProviders.OpenAI, connectionErrorCode: ProviderConnectionErrorCode.Unresponsive,
+        retryReason: ProviderRetryReason.Exhausted, connectionRetryAttempt: 5
+      },
+      explanation: 'I could not reconnect to OpenAI after several attempts.'
+    },
+    {
+      diagnostics: {
+        provider: LLMProviders.OpenAI, connectionErrorCode: ProviderConnectionErrorCode.Unresponsive,
+        retryReason: ProviderRetryReason.Exhausted, connectionRetryAttempt: 0
+      },
+      explanation: 'My connection to OpenAI stopped responding.'
+    }
+  ])('explains connection failures alongside saved work: $explanation', async ({ diagnostics, explanation }) => {
+    const trackedSteps = [
+      { label: 'Inspect originals', status: 'completed' as const },
+      { label: 'Review the saved edit', status: 'in_progress' as const }
+    ]
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Continue.' }], catalog: createCatalog(),
+      initialTrackedSteps: trackedSteps,
+      callModel: async () => {
+        throw new AgentModelProviderError('Connection failed', false, CompletionFailureKind.Connection, {
+          ...diagnostics, providerEventCount: 0, providerCompleted: false, elapsedMs: 10_000
+        })
+      },
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(result.answer).toContain(explanation)
+    expect(result.answer).toContain('progress is saved')
+    expect(result.answer).toContain('Inspect originals')
+    expect(result.answer).toContain('Review the saved edit')
+    expect(result.answer).not.toContain('local network instability')
+    expect(result.trackedSteps).toEqual(trackedSteps)
+  })
+
+  it('keeps unplanned work unfinished when the provider disconnects', async () => {
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Finish the authorized task.' }],
+      catalog: createCatalog(),
+      callModel: async () => {
+        throw new AgentModelProviderError('Connection failed', false, CompletionFailureKind.Connection)
+      },
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(result.answer).toContain('Check the saved progress and continue the unfinished task')
+    expect(result.answer).not.toContain('Produce the final answer')
+    expect(result.intent).toBe('error')
+  })
+
+  it('drains large image collections through bounded inspection turns before resuming the task', async () => {
+    const transcript: AgentToolTranscriptMessage[] = [{
+      role: 'user', content: 'Compare all nine photos and choose the best.',
+      files: Array.from({ length: 9 }, (_, index) => ({
+        dataBase64: 'x'.repeat(3 * 1_024 * 1_024),
+        mediaType: 'image/jpeg', filename: `/photos/${index}.jpg`
+      }))
+    }]
+    const inspected: string[] = []
+    const pages: number[] = []
+    const checkpoints: number[] = []
+    const executeFunction = vi.fn()
+    const result = await runAgentLoop({
+      transcript, catalog: createCatalog(), executeFunction,
+      loadAgentSkill: async () => null,
+      onCheckpoint: (state) => {
+        checkpoints.push(state.transcript.flatMap((message) =>
+          message.role === 'assistant' ? [] : message.files ?? []).length)
+      },
+      callModel: async (messages, _tools, options) => {
+        const files = messages.flatMap((message) => message.role === 'assistant' ? [] : message.files ?? [])
+        if (options.isImageInspection) {
+          expect(files.reduce((bytes, file) => bytes + file.dataBase64.length, 0))
+            .toBeLessThanOrEqual(12 * 1_024 * 1_024)
+          const { sources } = JSON.parse(messages.at(-1)!.content).image_inspection
+          pages.push(sources.length)
+          inspected.push(...sources.map((source: { filename: string }) => source.filename))
+          return { textContent: JSON.stringify({ observations: sources.map((source: { id: string, filename: string }) => ({
+            source_id: source.id, findings: `Useful visual facts from ${source.filename}`
+          })) }) }
+        }
+
+        expect(files).toHaveLength(0)
+        expect(inspected).toHaveLength(9)
+        expect(messages.filter((message) => message.role === 'user' &&
+          message.runtimeContext?.visualInspectionBatch)).toHaveLength(3)
+        return { textContent: 'The comparison is complete; photo 3 is the best fit.' }
+      }
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(pages).toEqual([4, 4, 1])
+    expect(checkpoints).toEqual([5, 1, 0])
+    expect(new Set(inspected).size).toBe(9)
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it('applies owner cancellation before another queued inspection and preserves unseen sources', async () => {
+    const transcript: AgentToolTranscriptMessage[] = [{
+      role: 'user', content: 'Inspect the collection.',
+      files: Array.from({ length: 9 }, () => ({ dataBase64: 'image', mediaType: 'image/png' }))
+    }]
+    let cancelled = false
+    const result = await runAgentLoop({
+      transcript, catalog: createCatalog(), executeFunction: vi.fn(),
+      loadAgentSkill: async () => null,
+      drainOwnerMessages: async () => {
+        if (cancelled) {
+          return []
+        }
+
+        cancelled = true
+        return [{ role: 'user', content: 'Cancel that task.' }]
+      },
+      callModel: async (messages, _tools, options) => {
+        expect(options.isImageInspection).toBe(false)
+        expect(messages.some((message) => message.content === 'Cancel that task.')).toBe(true)
+        expect(messages.every((message) => message.role === 'assistant' || !message.files?.length)).toBe(true)
+        return { toolCalls: [toolCall('cancel', AGENT_CANCELLATION_TOOL_NAME, { acknowledgment: 'Stopped.' })] }
+      }
+    })
+
+    expect(result.intent).toBe('cancelled')
+    expect(result.transcript[0]).toMatchObject({ files: expect.any(Array) })
+    expect(result.transcript[0]!.role === 'user' && result.transcript[0]!.files).toHaveLength(9)
+  })
+
+  it('checkpoints uninspected sources at the iteration cap and resumes only the remaining images', async () => {
+    const transcript: AgentToolTranscriptMessage[] = [{
+      role: 'user', content: 'Compare every photo.',
+      files: Array.from({ length: 9 }, (_, index) => ({
+        dataBase64: 'image', mediaType: 'image/png', filename: `${index}.png`
+      }))
+    }]
+    const seen: string[] = []
+    const callModel: AgentLoopParams['callModel'] = async (messages, _tools, options) => {
+      if (!options.isImageInspection) {
+        return { textContent: 'All nine photos have been compared.' }
+      }
+
+      const { sources } = JSON.parse(messages.at(-1)!.content).image_inspection
+      seen.push(...sources.map((source: { filename: string }) => source.filename))
+      return { textContent: JSON.stringify({ observations: sources.map((source: { id: string }) => ({
+        source_id: source.id, findings: 'Task-relevant visual facts.'
+      })) }) }
+    }
+    const params = {
+      transcript, catalog: createCatalog(), callModel, executeFunction: vi.fn(),
+      loadAgentSkill: async (): Promise<null> => null
+    }
+
+    const first = await runAgentLoop({ ...params, maxIterations: 1 })
+    expect(first.intent).toBe('error')
+    expect(first.answer).toContain('uninspected: 1')
+    expect(seen).toHaveLength(8)
+    const checkpoint = createAgentLoopContinuationState({
+      originalInput: 'Compare every photo.', clarificationQuestion: '', planWidgetId: '',
+      trackedSteps: [], executionHistory: [], loadedToolkitIds: [], activeSkillId: null,
+      transcript: first.transcript
+    })
+
+    const resumed = await runAgentLoop({ ...params, transcript: checkpoint.transcript })
+    expect(resumed.intent).toBe('answer')
+    expect(seen).toHaveLength(9)
+    expect(new Set(seen).size).toBe(9)
+  })
+
+  it.each([
+    'optional', 'default', 'nondefault', 'required', 'failed', 'compacted', 'partial', 'retained',
+    'planned', 'resumed', 'recovered', 'steered', 'multiple'
+  ])('keeps completion review conservative for a %s lookup', async (scenario) => {
+    const catalog = createCatalog()
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable,
+      functionConfig: {
+        ...callable.functionConfig,
+        parameters: {
+          ...callable.functionConfig.parameters,
+          properties: { query: { type: 'string' }, detail: { default: 'summary' } }
+        },
+        ...(scenario !== 'required'
+          ? { completion_review: ToolCompletionReview.Optional }
+          : {})
+      }
+    })
+    const observation = {
+      status: scenario === 'failed' ? 'error' : 'success',
+      data: { output: { result: {
+        success: scenario !== 'failed',
+        ...(scenario === 'partial' ? { truncated: true } : {})
+      } } },
+      ...(scenario === 'compacted' ? { observation_compacted: true } : {}),
+      ...(scenario === 'retained' ? { execution: { id: 'lookup', state: 'running' } } : {})
+    }
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName,
+      status: observation.status,
+      observation: JSON.stringify(observation),
+      requestedToolInput: JSON.stringify({
+        query: 'first',
+        ...(['default', 'nondefault'].includes(scenario)
+          ? { detail: scenario === 'default' ? 'summary' : 'hourly' }
+          : {})
+      })
+    } }))
+    const calls = [toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'first' })]
+    if (scenario === 'multiple') {
+      calls.push(toolCall('second', CALLABLE_TOOL_NAME, { query: 'second' }))
+    }
+
+    const callModel = vi.fn()
+    if (scenario === 'recovered') {
+      callModel.mockResolvedValueOnce({ textContent: '' })
+    }
+    callModel.mockResolvedValueOnce({ toolCalls: calls })
+      .mockResolvedValueOnce({ textContent: 'The requested result.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete', reason: 'The result supports the answer.'
+      }) })
+    let delivered = false
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Look up the value.' }],
+      catalog, callModel, executeFunction,
+      ...(scenario === 'planned' ? { initialTrackedSteps: [
+        { label: 'Look up the value', status: 'completed' as const }
+      ] } : {}),
+      ...(scenario === 'resumed' ? { initialExecutionHistory: [] } : {}),
+      drainOwnerMessages: async () => {
+        if (scenario === 'steered' && executeFunction.mock.calls.length && !delivered) {
+          delivered = true
+          return [{ role: 'user' as const, content: 'Use the revised scope.' }]
+        }
+
+        return []
+      },
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.routineLookup === true).toBe(['optional', 'default'].includes(scenario))
+    expect(callModel.mock.calls.some(([, , options]) => options.isCompletionReview))
+      .toBe(!['optional', 'default'].includes(scenario))
+  })
+
+  it.each(['context', 'truncated'])('recovers a %s completion review without repeating completed tools', async (failure) => {
+    const answer = 'The verified receipt is release-42.'
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName, status: 'success', observation: answer
+    } }))
+    const reviews: Array<{ messages: AgentToolTranscriptMessage[], recovering: boolean }> = []
+    let operationalCalls = 0
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Read the saved receipt and report it.' }],
+      catalog: createCatalog(), executeFunction, loadAgentSkill: async () => null,
+      callModel: async (messages, _tools, options) => {
+        if (!options.isCompletionReview) {
+          operationalCalls += 1
+          return operationalCalls === 1
+            ? { toolCalls: [toolCall('receipt', CALLABLE_TOOL_NAME, { query: 'receipt' })] }
+            : { textContent: answer }
+        }
+
+        reviews.push({ messages: structuredClone(messages), recovering: options.isContextRecoveryAttempt === true })
+        if (reviews.length === 1) {
+          if (failure === 'context') {
+            throw new AgentModelProviderError('The review exceeds native capacity.', true)
+          }
+
+          return { textContent: '{"status":', isTruncated: true }
+        }
+
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'The tool evidence verifies the receipt.' }) }
+      }
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe(answer)
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(reviews.map((review) => review.recovering)).toEqual([false, true])
+    expect(reviews[1]!.messages).toEqual(reviews[0]!.messages)
+    expect(reviews[1]!.messages.at(-2)?.content).toBe(answer)
+    expect(JSON.parse(reviews[1]!.messages.at(-1)!.content).completion_review).toBe(true)
+  })
+
+  it('bounds completion review recovery and retains evidence when capacity remains insufficient', async () => {
+    const warning = vi.spyOn(LogHelper, 'warning').mockImplementation(() => {})
+    let reviews = 0
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Report the verified receipt.' }],
+      catalog: createCatalog(), initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'Verified release-42.'
+      }],
+      executeFunction: vi.fn(), loadAgentSkill: async () => null,
+      callModel: async (_messages, _tools, options) => {
+        if (!options.isCompletionReview) {
+          return { textContent: 'Verified release-42.' }
+        }
+
+        reviews += 1
+        throw new AgentModelProviderError(
+          'The request cannot fit.', !options.isContextRecoveryAttempt, CompletionFailureKind.Context
+        )
+      }
+    })
+
+    expect(reviews).toBe(2)
+    expect(result.intent).toBe('blocked')
+    expect(result.answer).toBe('Verified release-42.')
+    expect(warning).toHaveBeenCalledWith('Agent completion review could not finish (context)')
+    expect(result.executionHistory).toHaveLength(1)
+  })
+
+  it('does not accept or retry a completion review that outlives the run deadline', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const runBudget = new AgentRunBudget(Date.now() + 180_000)
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [
+        toolCall('inspect', CALLABLE_TOOL_NAME, { query: 'inspect' })
+      ] })
+      .mockResolvedValueOnce({ textContent: 'Inspection completed.' })
+      .mockImplementationOnce(async () => {
+        clock.mockReturnValue(180_000)
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'Complete.' }) }
+      })
+
+    try {
+      const result = await runAgentLoopWithCompletionReview({
+        transcript: [{ role: 'user', content: 'Inspect the source.' }],
+        catalog: createCatalog(), runBudget, callModel,
+        executeFunction: async () => ({ output: 'Source inspected.' }),
+        loadAgentSkill: async () => null
+      })
+
+      expect(result.intent).toBe('blocked')
+      expect(result.answer).toBe('Inspection completed.')
+      expect(callModel).toHaveBeenCalledTimes(3)
+    } finally {
+      runBudget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('retains completed tool receipts when the shared deadline expires', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const runBudget = new AgentRunBudget(Date.now() + 180_000)
+    const callModel = vi.fn(async () => ({ toolCalls: [
+      toolCall('completed-work', CALLABLE_TOOL_NAME, { query: 'inspect' }),
+      toolCall('unstarted-plan', AGENT_PLAN_TOOL_NAME, {
+        steps: [{ label: 'Inspect and verify', status: 'completed' }]
+      }),
+      toolCall('unstarted-work', CALLABLE_TOOL_NAME, { query: 'verify' })
+    ] }))
+
+    try {
+      const result = await runAgentLoop({
+        transcript: [{ role: 'user', content: 'Inspect the source.' }],
+        catalog: createCatalog(),
+        initialTrackedSteps: [{ label: 'Inspect and verify', status: 'in_progress' }],
+        runBudget,
+        callModel,
+        executeFunction: async () => {
+          clock.mockReturnValue(180_000)
+          return { output: 'Inspection completed.' }
+        },
+        loadAgentSkill: async () => null
+      })
+
+      expect(result.intent).toBe('error')
+      expect(result.answer).toContain('run deadline')
+      expect(result.trackedSteps[0]?.status).toBe('in_progress')
+      expect(result.transcript).toContainEqual(expect.objectContaining({
+        role: 'tool', toolCallId: 'completed-work'
+      }))
+      expect(result.transcript.filter((message) => message.role === 'tool')
+        .map((message) => message.toolCallId)).toEqual([
+        'completed-work', 'unstarted-plan', 'unstarted-work'
+      ])
+      expect(callModel).toHaveBeenCalledOnce()
+    } finally {
+      runBudget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('enters finishing once without spending its reserve on auxiliary compaction', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const runBudget = new AgentRunBudget(Date.now() + 180_000)
+    clock.mockReturnValue(125_000)
+    const prepareContinuation = vi.fn()
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [
+        toolCall('required-check', CALLABLE_TOOL_NAME, { query: 'verify' })
+      ] })
+      .mockResolvedValueOnce({ textContent: 'Verified the result.' })
+
+    try {
+      const result = await runAgentLoop({
+        transcript: [{ role: 'user', content: 'Finish and verify.' }],
+        catalog: createCatalog(), runBudget, callModel, prepareContinuation,
+        executeFunction: async () => ({ output: 'Required check passed.' }),
+        loadAgentSkill: async () => null
+      })
+
+      expect(result.intent).toBe('answer')
+      expect(prepareContinuation).not.toHaveBeenCalled()
+      expect(callModel).toHaveBeenCalledTimes(2)
+      expect(result.transcript.filter((message) => message.role === 'user'
+        && message.content.includes('<execution_finishing_pass>'))).toHaveLength(1)
+      expect(result.transcript).toContainEqual(expect.objectContaining({
+        role: 'tool', toolCallId: 'required-check'
+      }))
+    } finally {
+      runBudget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it.each(['model', 'tool', 'review'])(
+    'interrupts %s work for owner cancellation and ends without reviewing unfinished plans',
+    async (phase) => {
+      const manager = new ConversationSessionManager()
+      const turn = manager.openAgentTurn('cancel-session')
+      const receipts: Array<Promise<boolean>> = []
+      const originalSignal = turn.getOwnerMessageSignal()
+      const interrupt = (): never => {
+        receipts.push(manager.queueAgentMessage('cancel-session', async () => ({
+          role: 'user', content: 'Stop the current task.'
+        }))!)
+        originalSignal.throwIfAborted()
+
+        throw new Error('Owner input must interrupt the active execution.')
+      }
+      const executeFunction = vi.fn(async () => interrupt())
+      const callModel = vi.fn()
+        .mockImplementationOnce(async () => {
+          if (phase === 'model') {
+            interrupt()
+          }
+
+          if (phase === 'review') {
+            return { textContent: 'The research is complete.' }
+          }
+
+          return { toolCalls: [
+            toolCall('running', CALLABLE_TOOL_NAME, { query: 'original' }),
+            toolCall('unstarted-plan', AGENT_PLAN_TOOL_NAME, {
+              steps: [{ label: 'Finish the research', status: 'completed' }]
+            })
+          ] }
+        })
+        .mockImplementation(async (messages, _tools, options) => {
+          if (options.isCompletionReview) {
+            interrupt()
+          }
+
+          expect(messages.at(-1)).toMatchObject({
+            role: 'user', content: 'Stop the current task.'
+          })
+          expect(turn.getOwnerMessageSignal().aborted).toBe(false)
+
+          return { toolCalls: [
+            toolCall('unwanted', CALLABLE_TOOL_NAME, { query: 'more work' }),
+            toolCall('cancel', AGENT_CANCELLATION_TOOL_NAME, {
+              acknowledgment: 'Stopped.'
+            })
+          ] }
+        })
+
+      try {
+        const result = await runAgentLoopWithCompletionReview({
+          transcript: [{ role: 'user', content: 'Research the topic.' }],
+          catalog: createCatalog(),
+          initialTrackedSteps: [{ label: 'Finish the research', status: 'in_progress' }],
+          callModel,
+          executeFunction,
+          drainOwnerMessages: turn.drainOwnerMessages,
+          getOwnerMessageSignal: turn.getOwnerMessageSignal,
+          loadAgentSkill: async () => null
+        })
+
+        expect(result).toMatchObject({ intent: 'cancelled', answer: 'Stopped.' })
+        expect(callModel).toHaveBeenCalledTimes(phase === 'review' ? 3 : 2)
+        expect(executeFunction).toHaveBeenCalledTimes(phase === 'tool' ? 1 : 0)
+        expect(await Promise.all(receipts)).toEqual([true])
+        expect(result.trackedSteps[0]?.status).toBe('in_progress')
+        expect(result.transcript.filter((message) => message.role === 'tool')
+          .map((message) => message.toolCallId)).toEqual(phase === 'tool'
+          ? ['running', 'unstarted-plan', 'unwanted', 'cancel']
+          : ['unwanted', 'cancel'])
+      } finally {
+        turn.close()
+      }
+    }
+  )
+
+  it.each(['tool', 'answer'])(
+    'reconsiders a proposed %s when owner messages arrive during model generation',
+    async (responseKind) => {
+      const manager = new ConversationSessionManager()
+      const turn = manager.openAgentTurn('steering')
+      const receipts: Array<Promise<boolean>> = []
+      const files = [{ mediaType: 'image/png', dataBase64: 'aW1hZ2U=' }]
+      const prepare = vi.fn(async () => ({
+        role: 'user' as const,
+        content: 'Use this reference.',
+        files
+      }))
+      const executeFunction = vi.fn()
+      const applied = vi.fn()
+      const transcript: AgentToolTranscriptMessage[] = []
+      const callModel = vi.fn()
+        .mockImplementationOnce(async () => {
+          receipts.push(manager.queueAgentMessage('steering', prepare)!)
+          receipts.push(manager.queueAgentMessage('steering', async () => ({
+            role: 'user', content: 'Keep the answer brief.'
+          }))!)
+
+          return responseKind === 'tool'
+            ? { toolCalls: [toolCall('stale', CALLABLE_TOOL_NAME, { query: 'old' })] }
+            : { textContent: 'An answer without the new instructions.' }
+        })
+        .mockImplementationOnce(async (messages) => {
+          expect(messages).toEqual([
+            { role: 'user', content: 'Use this reference.', files },
+            { role: 'user', content: 'Keep the answer brief.' }
+          ])
+
+          return { textContent: 'Updated answer.' }
+        })
+
+      try {
+        const result = await runAgentLoop({
+          transcript, catalog: createCatalog(), callModel, executeFunction,
+          drainOwnerMessages: turn.drainOwnerMessages,
+          onOwnerMessagesApplied: applied,
+          loadAgentSkill: async () => null
+        })
+
+        expect(result.answer).toBe('Updated answer.')
+        expect(executeFunction).not.toHaveBeenCalled()
+        expect(callModel).toHaveBeenCalledTimes(2)
+        expect(prepare).toHaveBeenCalledTimes(1)
+        expect(applied).toHaveBeenCalledTimes(1)
+        expect(await Promise.all(receipts)).toEqual([true, true])
+      } finally {
+        turn.close()
+      }
+    }
+  )
+
+  it('settles a running parallel batch before skipping unstarted calls and applying owner instructions', async () => {
+    const catalog = createCatalog()
+    const serialName = 'test__lookup__serial'
+    catalog.functionsByToolName.set(serialName, {
+      ...callable,
+      concurrency: ToolConcurrency.Serial
+    })
+    const pending: AgentToolTranscriptMessage[] = []
+    const finished: string[] = []
+    const transcript: AgentToolTranscriptMessage[] = []
+    const executeFunction = vi.fn(async (_fn, input) => {
+      const { query } = JSON.parse(input)
+
+      if (query === 'one') {
+        pending.push({ role: 'user', content: 'Stop the remaining lookups.' })
+      }
+
+      await Promise.resolve()
+      finished.push(query)
+
+      return { execution: {
+        function: callable.qualifiedName, status: 'success', observation: input
+      } }
+    })
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [
+        toolCall('one', CALLABLE_TOOL_NAME, { query: 'one' }),
+        toolCall('two', CALLABLE_TOOL_NAME, { query: 'two' }),
+        toolCall('barrier', serialName, { query: 'barrier' }),
+        toolCall('three', CALLABLE_TOOL_NAME, { query: 'three' })
+      ] })
+      .mockImplementationOnce(async (messages) => {
+        expect(finished).toEqual(['one', 'two'])
+        expect(messages.filter((message: AgentToolTranscriptMessage) => message.role === 'tool'))
+          .toEqual([
+            expect.objectContaining({ toolCallId: 'one' }),
+            expect.objectContaining({ toolCallId: 'two' }),
+            expect.objectContaining({ toolCallId: 'barrier', content: expect.stringContaining('skipped') }),
+            expect.objectContaining({ toolCallId: 'three', content: expect.stringContaining('skipped') })
+          ])
+        expect(messages.at(-1)).toEqual({ role: 'user', content: 'Stop the remaining lookups.' })
+
+        return { textContent: 'Stopped.' }
+      })
+
+    const result = await runAgentLoop({
+      transcript, catalog, callModel, executeFunction,
+      drainOwnerMessages: async () => pending.splice(0),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.answer).toBe('Stopped.')
+    expect(executeFunction).toHaveBeenCalledTimes(2)
+    expect(result.executionHistory).toHaveLength(2)
+    expect(callModel).toHaveBeenCalledTimes(2)
+  })
+
+  it('reconsiders an ending when owner input arrives during completion review', async () => {
+    const pending: AgentToolTranscriptMessage[] = []
+    let reviewed = false
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'one' })] })
+      .mockResolvedValueOnce({ textContent: 'Original answer.' })
+      .mockImplementationOnce(async (_messages, _tools, options) => {
+        expect(options.isCompletionReview).toBe(true)
+        pending.push({ role: 'user', content: 'Also explain the result.' })
+        reviewed = true
+
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'Verified.' }) }
+      })
+      .mockImplementationOnce(async (messages, _tools, options) => {
+        expect(reviewed).toBe(true)
+        expect(options.isCompletionReview).toBeUndefined()
+        expect(messages.at(-1)).toEqual({ role: 'user', content: 'Also explain the result.' })
+
+        return { textContent: 'Answer with explanation.' }
+      })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'Verified.' }) })
+
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [], catalog: createCatalog(), callModel,
+      executeFunction: async () => ({ execution: {
+        function: callable.qualifiedName, status: 'success', observation: 'Verified result.'
+      } }),
+      drainOwnerMessages: async () => pending.splice(0),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.answer).toBe('Answer with explanation.')
+    expect(result.transcript.some((message) => message.content === 'Original answer.')).toBe(false)
+  })
+
+  it('retains owner updates and attachments when final synthesis retries with reduced evidence', async () => {
+    const files = [{ mediaType: 'image/png', dataBase64: 'aW1hZ2U=' }]
+    const update: AgentToolTranscriptMessage = {
+      role: 'user', content: 'Explain this reference instead.', files
+    }
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Original request.' },
+      {
+        role: 'assistant', content: '',
+        toolCalls: [toolCall('old', CALLABLE_TOOL_NAME, { query: 'old' })]
+      },
+      { role: 'tool', toolCallId: 'old', toolName: CALLABLE_TOOL_NAME, content: 'Earlier result.' },
+      update
+    ]
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ isTruncated: true, textContent: 'Partial answer.' })
+      .mockImplementationOnce(async (messages) => {
+        expect(messages.at(-1)).toEqual(update)
+        expect(messages.filter((message: AgentToolTranscriptMessage) => message.role === 'tool'))
+          .toEqual([])
+
+        return { textContent: 'Reference explained.' }
+      })
+
+    const result = await runAgentLoop({
+      transcript, catalog: createCatalog(), callModel,
+      executeFunction: vi.fn(), loadAgentSkill: async () => null,
+      maxIterations: 0
+    })
+
+    expect(result.answer).toBe('Reference explained.')
+  })
+
+  it('rechecks owner input received during synthesis without renewing the tool budget', async () => {
+    const pending: AgentToolTranscriptMessage[] = []
+    const executeFunction = vi.fn()
+    const callModel = vi.fn()
+      .mockImplementationOnce(async () => {
+        pending.push({ role: 'user', content: 'Use a shorter explanation.' })
+
+        return { textContent: 'Stale explanation.' }
+      })
+      .mockImplementationOnce(async (messages, tools, options) => {
+        expect(messages.at(-1)).toEqual({ role: 'user', content: 'Use a shorter explanation.' })
+        expect(options.isFinalizationAttempt).toBe(true)
+        expect(tools.map((tool: { function: { name: string } }) => tool.function.name))
+          .toEqual([AGENT_CLARIFICATION_TOOL_NAME, AGENT_CANCELLATION_TOOL_NAME])
+
+        return { textContent: 'Short explanation.' }
+      })
+
+    const result = await runAgentLoop({
+      transcript: [], catalog: createCatalog(), callModel, executeFunction,
+      drainOwnerMessages: async () => pending.splice(0),
+      loadAgentSkill: async () => null, maxIterations: 0
+    })
+
+    expect(result.answer).toBe('Short explanation.')
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { state: ToolExecutionState.Running, compacted: false, functions: ['wait', 'read', 'cancel'] },
+    { state: ToolExecutionState.Completed, compacted: false, functions: [] },
+    { state: ToolExecutionState.Completed, compacted: true, functions: ['read'] }
+  ])('loads only needed execution controls for $state output (compacted=$compacted)', async ({ state, compacted, functions }) => {
+    coreMocks.getFlattenedTools.mockReturnValue([{
+      toolkitId: 'system_utilities', toolkitName: 'System Utilities',
+      toolkitDescription: 'Manage executions', toolId: 'tool_executions',
+      toolName: 'Tool Executions', toolDescription: 'Read retained results'
+    }])
+    coreMocks.getToolFunctions.mockReturnValue(Object.fromEntries(
+      ['wait', 'read', 'cancel'].map((name) => [name, {
+        description: `${name} retained execution`,
+        parameters: {
+          type: 'object', properties: { executionId: { type: 'string' } },
+          required: ['executionId']
+        }
+      }])
+    ))
+    const executeFunction = vi.fn().mockResolvedValue({
+      executionHandle: { id: 'retained', state },
+      execution: {
+        function: callable.qualifiedName, status: 'success',
+        observation: JSON.stringify({
+          status: 'success', observation_compacted: compacted,
+          execution: { id: 'retained', state },
+          ...(compacted ? { data_preview: 'Saved result preview' } : { data: 'Complete result' })
+        })
+      }
+    })
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('scan', CALLABLE_TOOL_NAME, { query: 'files' })] })
+      .mockImplementationOnce(async (_messages, tools) => {
+        expect(tools.map((tool: { function: { name: string } }) => tool.function.name))
+          .toEqual([
+            CALLABLE_TOOL_NAME,
+            ...functions.map((name) => `system_utilities__tool_executions__${name}`)
+          ])
+
+        return { textContent: 'Done.' }
+      })
+
+    await runAgentLoop({
+      transcript: [], catalog: createCatalog(), callModel, executeFunction,
+      loadAgentSkill: async () => null
+    })
+    expect(executeFunction).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs ordinary calls concurrently by default and preserves emitted history and result order', async () => {
+    const catalog = createCatalog()
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable,
+      functionConfig: callable.functionConfig
+    })
+    const started: string[] = []
+    let releaseFirst: () => void = () => {}
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const result = await runAgentLoop({
+      transcript: [],
+      catalog,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ toolCalls: [
+          toolCall('first', CALLABLE_TOOL_NAME, { query: 'first' }),
+          toolCall('second', CALLABLE_TOOL_NAME, { query: 'second' })
+        ] })
+        .mockResolvedValueOnce({ textContent: 'Done.' }),
+      executeFunction: async (_callable, input) => {
+        const { query } = JSON.parse(input)
+        started.push(query)
+        if (query === 'first') {
+          await firstGate
+        } else {
+          releaseFirst()
+          throw new Error('second lookup failed')
+        }
+
+        return { execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: query,
+          requestedToolInput: input
+        } }
+      },
+      loadAgentSkill: async () => null,
+      maxIterations: 2
+    })
+
+    expect(started).toEqual(['first', 'second'])
+    expect(result.executionHistory.map((record) => record.status)).toEqual(['success', 'error'])
+    expect(result.transcript.filter((message) => message.role === 'tool')
+      .map((message) => message.toolCallId)).toEqual(['first', 'second'])
+  }, 5_000)
+
+  it('keeps shared-session calls ordered and deduplicates identical parallel calls within a batch', async () => {
+    for (const parallel of [false, true]) {
+      const catalog = createCatalog()
+      catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+        ...callable,
+        functionConfig: callable.functionConfig,
+        concurrency: parallel ? ToolConcurrency.Parallel : ToolConcurrency.Serial
+      })
+      let active = 0
+      let maximumActive = 0
+      const executeFunction = vi.fn(async (_callable, input: string) => {
+        active += 1
+        maximumActive = Math.max(maximumActive, active)
+        await Promise.resolve()
+        await Promise.resolve()
+        active -= 1
+
+        return { execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: input,
+          requestedToolInput: input
+        } }
+      })
+      const result = await runAgentLoop({
+        transcript: [], catalog,
+        callModel: vi.fn()
+          .mockResolvedValueOnce({ toolCalls: [
+            toolCall('one', CALLABLE_TOOL_NAME, { query: 'same' }),
+            toolCall('two', CALLABLE_TOOL_NAME, { query: parallel ? 'same' : 'other' })
+          ] })
+          .mockResolvedValueOnce({ textContent: 'Done.' }),
+        executeFunction,
+        loadAgentSkill: async () => null,
+        maxIterations: 2
+      })
+
+      expect(maximumActive).toBe(1)
+      expect(executeFunction).toHaveBeenCalledTimes(parallel ? 1 : 2)
+      if (parallel) {
+        expect(JSON.stringify(result.transcript)).toContain('Duplicate call blocked')
+      }
+    }
+  })
+
+  it('drains both safe calls when the owner cancels the agent run', async () => {
+    const catalog = createCatalog()
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable,
+      functionConfig: callable.functionConfig
+    })
+    const controller = new AbortController()
+    let started = 0
+    let finished = 0
+    const run = runAgentLoop({
+      transcript: [], catalog, signal: controller.signal,
+      callModel: vi.fn().mockResolvedValueOnce({ toolCalls: [
+        toolCall('one', CALLABLE_TOOL_NAME, { query: 'one' }),
+        toolCall('two', CALLABLE_TOOL_NAME, { query: 'two' })
+      ] }),
+      executeFunction: async (_callable, input) => {
+        const canceled = new Promise<void>((resolve) => {
+          controller.signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        started += 1
+        if (started === 2) {
+          controller.abort(new Error('Owner canceled.'))
+        }
+        await canceled
+        finished += 1
+
+        return { execution: {
+          function: callable.qualifiedName, status: 'success', observation: input
+        } }
+      },
+      loadAgentSkill: async () => null,
+      maxIterations: 1
+    })
+
+    await expect(run).rejects.toThrow('Owner canceled.')
+    expect(finished).toBe(2)
+  }, 5_000)
+
+  it('treats serial calls as barriers between concurrent groups', async () => {
+    const catalog = createCatalog()
+    const serialName = 'test__lookup__serial'
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable,
+      functionConfig: callable.functionConfig
+    })
+    catalog.functionsByToolName.set(serialName, { ...callable, qualifiedName: 'test.lookup.serial', concurrency: ToolConcurrency.Serial })
+    const finished: string[] = []
+    await runAgentLoop({
+      transcript: [], catalog,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ toolCalls: [
+          toolCall('one', CALLABLE_TOOL_NAME, { query: 'one' }),
+          toolCall('two', CALLABLE_TOOL_NAME, { query: 'two' }),
+          toolCall('barrier', serialName, { query: 'barrier' }),
+          toolCall('three', CALLABLE_TOOL_NAME, { query: 'three' })
+        ] })
+        .mockResolvedValueOnce({ textContent: 'Done.' }),
+      executeFunction: async (fn, input) => {
+        const { query } = JSON.parse(input)
+        if (query === 'barrier') {
+          expect(finished.sort()).toEqual(['one', 'two'])
+        }
+        if (query === 'three') {
+          expect(finished).toContain('barrier')
+        }
+        await Promise.resolve()
+        finished.push(query)
+
+        return { execution: {
+          function: fn.qualifiedName, status: 'success', observation: input,
+          requestedToolInput: input
+        } }
+      },
+      loadAgentSkill: async () => null,
+      maxIterations: 2
+    })
+    expect(finished).toHaveLength(4)
+  })
+
+  it('keeps reasoning from successive model calls separate in live events and saved traces', async () => {
+    const displayNames = { toolkitName: 'Test Toolkit', toolName: 'Official Lookup' }
+    coreMocks.resolveToolById.mockReturnValue(displayNames)
+
+    const modelState = CONFIG_STATE.getModelState()
+    vi.spyOn(modelState, 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    vi.spyOn(modelState, 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI,
+      model: 'gpt-6-sol'
+    })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({
+      reasoning: 'on',
+      speed: 'auto'
+    })
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    const onProgressEvent = vi.fn()
+    const duty = new ReActLLMDuty({ input: 'Check the weather.', onProgressEvent })
+    Object.assign(duty, {
+      // A turn ID must not group reasoning across separate model calls.
+      reasoningGenerationId: 'turn',
+      writeAgentPromptLog: vi.fn()
+    })
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Check the weather.' }
+    ]
+    const catalog = createCatalog()
+    const call = toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'weather' })
+    const unusedCall = toolCall('unused', CALLABLE_TOOL_NAME, { query: 'forecast' })
+    coreMocks.prompt
+      .mockImplementationOnce(async (_messages, params) => {
+        params.onAttempt({
+          attemptId: 'weather-attempt', startedAt: 1_000, provider: LLMProviders.OpenAI,
+          duty: 'react', transport: 'http', outcome: 'completed', elapsedMs: 500,
+          inferenceTimeoutMs: 120_000, streamIdleTimeoutMs: 30_000,
+          streamOpenMs: 50, firstToolInputMs: 300, lastEvent: 'finish'
+        })
+        params.onReasoningToken('Checking ')
+        params.onReasoningToken('the weather.')
+        params.onToolCall({ ...call, function: { ...call.function, arguments: '' } })
+        params.onToolCall(call)
+        params.onToolCall(unusedCall)
+
+        return { output: '', toolCalls: [call, unusedCall] }
+      })
+      .mockImplementationOnce(async (_messages, params) => {
+        params.onReasoningToken('Reading ')
+        params.onReasoningToken('the result.')
+
+        return { output: 'It is sunny.' }
+      })
+
+    await duty['callAgentModel'](
+      transcript,
+      'Check the weather.',
+      catalog.tools,
+      { isRecoveryAttempt: false },
+      undefined,
+      catalog.functionsByToolName
+    )
+    expect(duty['responseTraceCollector'].snapshot({}).toolCalls[0]).toMatchObject({
+      ...displayNames,
+      status: 'preparing',
+      preparationStartedAt: 1_000
+    })
+    expect(onProgressEvent).toHaveBeenCalledWith({
+      type: 'tool_call',
+      toolCall: expect.objectContaining({
+        ...displayNames, status: 'preparing', preparationStartedAt: 1_000
+      })
+    })
+    expect(onProgressEvent.mock.calls.filter(([event]) =>
+      event.type === 'tool_call' && event.toolCall.status === 'preparing'
+    )).toHaveLength(2)
+    expect(duty['responseTraceCollector'].snapshot({}).inferences).toEqual([
+      expect.objectContaining({
+        attemptId: 'weather-attempt', phase: 'agent', elapsedMs: 500,
+        streamOpenMs: 50, firstToolInputMs: 300
+      })
+    ])
+    const rejection = 'Duplicate call blocked: reuse the existing weather observation.'
+    duty['closeStreamedToolCall'](call.id, rejection)
+    duty['closeStreamedToolCalls']()
+    expect(duty['responseTraceCollector'].snapshot({}).toolCalls[0]).toMatchObject({
+      ...displayNames,
+      status: 'error', errorMessage: rejection, input: call.function.arguments
+    })
+    expect(duty['responseTraceCollector'].snapshot({}).toolCalls[1]).toMatchObject({
+      status: 'error', errorMessage: 'This proposed tool call was not executed.'
+    })
+    expect(onProgressEvent).toHaveBeenCalledWith({
+      type: 'tool_call',
+      toolCall: expect.objectContaining({ status: 'error', errorMessage: rejection })
+    })
+
+    now.mockReturnValue(2_000)
+    duty['responseTraceCollector'].record({
+      type: 'tool_call',
+      toolCall: { id: call.id, name: callable.qualifiedName, status: 'success' }
+    })
+    transcript.push(
+      { role: 'assistant', content: '', toolCalls: [call] },
+      {
+        role: 'tool',
+        toolCallId: call.id,
+        toolName: CALLABLE_TOOL_NAME,
+        content: 'Sunny.'
+      }
+    )
+    now.mockReturnValue(3_000)
+    await duty['callAgentModel'](
+      transcript,
+      'Check the weather.',
+      catalog.tools,
+      { isRecoveryAttempt: false }
+    )
+
+    const events = coreMocks.emitToChatClients.mock.calls
+      .filter(([event]) => event === 'llm-reasoning-token')
+      .map(([, payload]) => payload)
+    expect(events).toHaveLength(4)
+    expect(events[0].generationId).toBe(events[1].generationId)
+    expect(events[2].generationId).toBe(events[3].generationId)
+    expect(events[2].generationId).not.toBe(events[0].generationId)
+    const trace = duty['responseTraceCollector'].snapshot({})
+    expect(trace.reasoning).toEqual([
+      {
+        id: events[0].generationId,
+        text: 'Checking the weather.',
+        planStepId: null,
+        phase: 'agent',
+        startedAt: 1_000
+      },
+      {
+        id: events[2].generationId,
+        text: 'Reading the result.',
+        planStepId: null,
+        phase: 'agent',
+        startedAt: 3_000
+      }
+    ])
+  })
+
+  it.each(['model', 'tool'])('does not recover or verify after cancellation during %s execution', async (phase) => {
+    const controller = new AbortController()
+    const reason = new Error('Owner canceled')
+    const callModel = vi.fn(async () => {
+      if (phase === 'model') {
+        controller.abort(reason)
+        throw new AgentModelProviderError('Interrupted inference', true)
+      }
+      return { toolCalls: [toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'weather' })] }
+    })
+    const executeFunction = vi.fn(async () => {
+      controller.abort(reason)
+      throw reason
+    })
+    await expect(runAgentLoopWithCompletionReview({
+      signal: controller.signal, transcript: [{ role: 'user', content: 'Check the weather.' }],
+      catalog: createCatalog(), callModel, executeFunction,
+      loadAgentSkill: async () => null
+    })).rejects.toBe(reason)
+    expect(callModel).toHaveBeenCalledTimes(1)
+    expect(executeFunction).toHaveBeenCalledTimes(phase === 'tool' ? 1 : 0)
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    coreMocks.resolveToolById.mockReturnValue(null)
+    coreMocks.getToolFunctions.mockReturnValue(null)
+  })
+
+  it('retains provider reasoning through tool exchanges and continuation', async () => {
+    const reasoning = 'The lookup is needed to answer the question.'
+    const reasoningItems: ProviderReasoningItem[] = [{
+      provider: LLMProviders.OpenAI, id: 'rs_lookup', text: '',
+      encryptedContent: 'encrypted-lookup'
+    }]
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ reasoning, reasoningItems,
+        toolCalls: [toolCall('lookup', CALLABLE_TOOL_NAME, { query: 'weather' })] })
+      .mockImplementationOnce(async (messages) => {
+        expect(messages).toContainEqual(expect.objectContaining({ role: 'assistant', reasoning, reasoningItems }))
+        return { textContent: 'It is sunny.', reasoning: 'The lookup confirms sunny weather.' }
+      })
+    const prepareContinuation = vi.fn(async (state) => structuredClone(state.transcript))
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Check the weather.' }],
+      catalog: createCatalog(), callModel, prepareContinuation,
+      maxIterations: 2, finishingIterations: 1,
+      executeFunction: async () => ({ execution: {
+        function: callable.qualifiedName, status: 'success', observation: 'Sunny.'
+      } }),
+      loadAgentSkill: async () => null
+    })
+    expect(prepareContinuation).toHaveBeenCalledOnce()
+    expect(result.transcript.at(-1)).toMatchObject({
+      role: 'assistant', content: 'It is sunny.', reasoning: 'The lookup confirms sunny weather.'
+    })
+  })
+
+  it('emits tool-accompanying progress and retains collection details through continuation', async () => {
+    const steps = [{ label: 'Retrieve requested documents', status: 'in_progress',
+      details: 'Verified item A; next list page 2. Enumeration is not complete.' }]
+    const onProgressMessage = vi.fn()
+    const prepareContinuation = vi.fn(async (state) => {
+      expect(state.trackedSteps).toEqual(steps)
+      return state.transcript
+    })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Retrieve all documents.' }], catalog: createCatalog(),
+      maxIterations: 2, finishingIterations: 1, prepareContinuation, onProgressMessage,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ textContent: 'Item A is verified. I am checking the next page.',
+          toolCalls: [toolCall('plan', AGENT_PLAN_TOOL_NAME, { steps })] })
+        .mockResolvedValueOnce({ textContent: 'The next page is unavailable.' })
+        .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'blocked', reason: 'The service is offline.' }) }),
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    expect(onProgressMessage).toHaveBeenCalledExactlyOnceWith('Item A is verified. I am checking the next page.')
+    expect(prepareContinuation).toHaveBeenCalledOnce()
+    expect(result.trackedSteps).toEqual(steps)
+    expect(result.transcript).toContainEqual(expect.objectContaining({
+      role: 'assistant', content: 'Item A is verified. I am checking the next page.'
+    }))
+  })
+
+  it('continues an incomplete invoice answer without replaying the downloaded item', async () => {
+    const catalog = createCatalog()
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Download all August invoices.' },
+      {
+        role: 'user',
+        content: 'Include September too. Keep the original filenames.'
+      }
+    ]
+
+    catalog.tools.push({
+      type: 'function',
+      function: {
+        name: AGENT_TOOLKIT_LOADER_NAME,
+        description: 'The full discovery catalog is unrelated to completion review.',
+        parameters: { type: 'object', properties: {} }
+      }
+    })
+    const initialExecutionHistory = [{
+      function: callable.qualifiedName, status: 'success',
+      observation: 'Verified invoice-0003.pdf. Other requested invoices remain.',
+      requestedToolInput: JSON.stringify({ query: 'invoice-0003' })
+    }]
+    const progressMessage =
+      'I downloaded one invoice. The remaining invoices are not downloaded yet.'
+    const onProgressMessage = vi.fn()
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: progressMessage })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'continue', reason: 'Invoice 0003 is verified. Download the remaining August and September invoices.' }) })
+      .mockImplementationOnce(async () => {
+        // Settle the displayed message before the next call resets its draft.
+        expect(onProgressMessage).toHaveBeenCalledExactlyOnceWith(
+          progressMessage
+        )
+
+        return {
+          toolCalls: [
+            toolCall('remaining', CALLABLE_TOOL_NAME, {
+              query: 'remaining-invoices'
+            })
+          ]
+        }
+      })
+      .mockResolvedValueOnce({ textContent: 'All requested invoices are downloaded and verified.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'All requested invoices have verified files.' }) })
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName, status: 'success',
+      observation: 'Remaining August and September invoice files verified.',
+      requestedToolInput: JSON.stringify({ query: 'remaining-invoices' })
+    } }))
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: structuredClone(transcript),
+      catalog, initialExecutionHistory, callModel, executeFunction,
+      onProgressMessage,
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe('All requested invoices are downloaded and verified.')
+    expect(onProgressMessage).toHaveBeenCalledExactlyOnceWith(progressMessage)
+    expect(executeFunction).toHaveBeenCalledExactlyOnceWith(
+      callable,
+      JSON.stringify({ query: 'remaining-invoices' }),
+      undefined,
+      'remaining'
+    )
+    expect(callModel.mock.calls[1]?.[1]).toEqual([])
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({ isCompletionReview: true })
+    expect(
+      callModel.mock.calls[1]?.[0].slice(0, transcript.length)
+    ).toEqual(transcript)
+    const review = JSON.parse(callModel.mock.calls[1]?.[0].at(-1).content)
+
+    expect(review.loaded_functions).toEqual([callable.qualifiedName])
+    expect(review.tool_evidence).toContainEqual(expect.objectContaining({
+      requested_input: JSON.stringify({ query: 'invoice-0003' }),
+      observation: expect.stringContaining('Verified invoice-0003.pdf.')
+    }))
+    expect(JSON.stringify(callModel.mock.calls[2]?.[0])).toContain('Invoice 0003 is verified')
+  })
+
+  it('keeps recovered proof visible during completion review after a long tool history', async () => {
+    const receipt = 'The archive checksum matches the signed receipt.'
+    const observation = JSON.stringify({
+      status: 'success',
+      output_log_path: '/artifacts/receipt',
+      data: { before: 'x'.repeat(1_800), receipt, after: 'x'.repeat(1_800) }
+    })
+    const initialExecutionHistory = Array.from({ length: 48 }, (_, index) => ({
+      function: callable.qualifiedName,
+      status: 'success' as const,
+      observation: JSON.stringify({
+        status: 'success',
+        output_log_path: `/artifacts/search-${index}`,
+        data: '\\"'.repeat(1_000)
+      })
+    }))
+    const executeFunction = vi.fn(async () => ({
+      execution: { function: callable.qualifiedName, status: 'success' as const, observation }
+    }))
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: 'I checked the archive.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'continue', reason: 'Recover the signed receipt.'
+      }) })
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('receipt', CALLABLE_TOOL_NAME, { query: 'signed receipt' })]
+      })
+      .mockResolvedValueOnce({ textContent: 'I verified the archive.' })
+      .mockImplementationOnce(async (messages) => {
+        const { tool_evidence: evidence } = JSON.parse(messages.at(-1).content)
+
+        expect(Array.isArray(evidence)).toBe(true)
+        expect(JSON.stringify(evidence).length).toBeLessThanOrEqual(TOOL_RESULT_INLINE_MAX_CHARS)
+        expect(evidence).toContainEqual(expect.objectContaining({ artifact: '/artifacts/search-0' }))
+        expect(evidence).toContainEqual(expect.objectContaining({
+          artifact: '/artifacts/receipt',
+          observation
+        }))
+
+        return { textContent: JSON.stringify({
+          status: 'continue', reason: 'Include the verified checksum outcome in the answer.'
+        }) }
+      })
+      .mockResolvedValueOnce({ textContent: receipt })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete', reason: 'The answer reports the verified outcome.'
+      }) })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Verify the archive against its receipt.' }],
+      catalog: createCatalog(),
+      initialExecutionHistory,
+      executeFunction,
+      callModel,
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe(receipt)
+    expect(executeFunction).toHaveBeenCalledOnce()
+  })
+
+  it('reviews the latest desktop frame from the current owner turn', async () => {
+    const frame = { dataBase64: 'Z2l2ZW4=', mediaType: 'image/png' }
+    const olderFrame = { dataBase64: 'b2xk', mediaType: 'image/png' }
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Inspect the previous window.' },
+      { role: 'tool', toolName: 'computer_use__cua__observe', toolCallId: 'previous-window',
+        content: '{"status":"success"}', files: [olderFrame] },
+      { role: 'user', content: 'Read the version from the About window.' },
+      { role: 'tool', toolName: 'computer_use__cua__observe', toolCallId: 'settings-window',
+        content: '{"status":"success"}', files: [olderFrame] },
+      { role: 'tool', toolName: 'computer_use__cua__act', toolCallId: 'about-window',
+        content: '{"status":"success"}', files: [frame] }
+    ]
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: 'The About window shows version 2.3.' })
+      .mockImplementationOnce(async (messages) => {
+        const review = messages.at(-1)
+        expect(messages.flatMap((message: AgentToolTranscriptMessage) =>
+          message.role === 'assistant' ? [] : message.files ?? []
+        )).toEqual([frame])
+        expect(JSON.parse(review.content).screenshot_evidence.tool_call_id).toBe('about-window')
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'The frame shows version 2.3.' }) }
+      })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript,
+      catalog: createCatalog(),
+      initialExecutionHistory: [{
+        function: 'computer_use.cua.act', toolCallId: 'about-window',
+        status: 'success', observation: '{"status":"success"}'
+      }],
+      callModel,
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.answer).toBe('The About window shows version 2.3.')
+    expect(callModel).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    {
+      status: 'revise',
+      observation: 'The checksums of both archives match.',
+      firstReason: 'Report the supported result for the second archive too.',
+      reason: 'State explicitly that both checksums match.',
+      finalAnswer: 'Both archive checksums match.',
+      intent: 'answer'
+    },
+    {
+      status: 'continue',
+      observation: 'The checksum of the first archive matches.',
+      firstReason: 'Verify the second archive.',
+      reason: 'Evidence for the second archive is still missing.',
+      finalAnswer: 'The first archive’s checksum matches. The second archive is still unverified.',
+      intent: 'blocked'
+    }
+  ])('delivers a final revision after repeated $status verdicts', async ({
+    status, observation, firstReason, reason, finalAnswer, intent
+  }) => {
+    const firstDraft = 'I verified the first archive.'
+    const revisedDraft = 'The first archive has been checked.'
+    const onProgressMessage = vi.fn()
+    const onCompletionReview = vi.fn()
+    const executeFunction = vi.fn(async () => ({
+      execution: {
+        function: callable.qualifiedName,
+        status: 'success' as const,
+        observation
+      }
+    }))
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('check', CALLABLE_TOOL_NAME, { query: 'archives' })]
+      })
+      .mockResolvedValueOnce({ textContent: firstDraft })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status, reason: firstReason
+      }) })
+      .mockResolvedValueOnce({ textContent: revisedDraft })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status, reason }) })
+      .mockResolvedValueOnce({ textContent: finalAnswer })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Verify both archives.' }],
+      catalog: createCatalog(),
+      executeFunction,
+      onProgressMessage,
+      onCompletionReview,
+      callModel,
+      loadAgentSkill: async () => null
+    })
+
+    expect(onCompletionReview.mock.calls).toEqual([
+      [{ intent: 'answer', verdict: status, revisionRequested: true }],
+      [{ intent: 'answer', verdict: status, revisionRequested: true }]
+    ])
+    expect(result.intent).toBe(intent)
+    expect(result.answer).toBe(finalAnswer)
+    expect(result.transcript.at(-1)).toEqual({ role: 'assistant', content: finalAnswer })
+    expect(result.transcript).toContainEqual(expect.objectContaining({
+      runtimeContext: { completion_review_feedback: reason }
+    }))
+    expect(result.executionHistory).toHaveLength(1)
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(onProgressMessage).toHaveBeenCalledExactlyOnceWith(firstDraft)
+    expect(callModel).toHaveBeenCalledTimes(6)
+    expect(callModel.mock.calls[5]?.[0].at(-2)).toMatchObject({
+      role: 'assistant', content: revisedDraft
+    })
+    expect(callModel.mock.calls[5]?.[0].at(-1)?.runtimeContext).toMatchObject({
+      final_answer_review: { feedback: reason }
+    })
+    expect(callModel.mock.calls[5]?.[1]).toEqual([])
+    expect(callModel.mock.calls[5]?.[2]).toMatchObject({ isFinalizationAttempt: true })
+  })
+
+  it('returns a genuine blocker without replaying input', async () => {
+    const executeFunction = vi.fn()
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Retrieve the documents.' }],
+      catalog: createCatalog(),
+      initialExecutionHistory: [{ function: callable.qualifiedName, status: 'error', observation: 'The document service is unavailable.' }],
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ textContent: 'The document service is unavailable.' })
+        .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'blocked', reason: 'The service is offline and no accessible copy exists.' }) }),
+      executeFunction, loadAgentSkill: async () => null
+    })
+    expect(result.intent).toBe('blocked')
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it.each([0, 2])('completes the current request while preserving unrelated pending work with %i operational turns', async (maxIterations) => {
+    const steps = [
+      { label: 'Activate the installed runtime', status: 'pending' as const },
+      {
+        label: 'Save the requested revision',
+        status: 'completed' as const,
+        details: 'Revision saved; exact files and requested timestamps verified.'
+      }
+    ]
+    const answer = 'The requested revision is saved and verified.'
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: answer })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete',
+        reason: 'The current request is complete. Runtime activation is separate.',
+        out_of_scope_steps: ['Activate the installed runtime']
+      }) })
+    const executeFunction = vi.fn()
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Save the verified revision.' }],
+      catalog: createCatalog(), initialTrackedSteps: steps, maxIterations,
+      callModel, executeFunction, loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe(answer)
+    expect(result.trackedSteps).toEqual(steps)
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      format: 'prose',
+      request: 'What is the temperature?',
+      draft: '{"temperature":20}',
+      answer: 'The temperature is 20 degrees.'
+    },
+    {
+      format: 'JSON',
+      request: 'What is the temperature? Return JSON with a temperature field.',
+      draft: 'The temperature is 30 degrees.',
+      answer: '{"temperature":20}'
+    }
+  ])('corrects the answer to $format from existing evidence without repeating work', async ({
+    request, draft, answer
+  }) => {
+    const ownerMessage = { role: 'user' as const, content: request }
+    const duty = new ReActLLMDuty({ input: request })
+
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    coreMocks.prompt.mockResolvedValueOnce({ output: answer })
+
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: draft })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'continue', reason: 'Report the observed temperature of 20 degrees in the requested format.'
+      }) })
+      .mockImplementationOnce(async (messages, tools, options) => duty['callAgentModel'](
+        messages, AGENT_SYSTEM_PROMPT, tools, options
+      ))
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete', reason: 'The answer matches the observation.'
+      }) })
+    const executeFunction = vi.fn()
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [ownerMessage],
+      catalog: createCatalog(),
+      initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success',
+        observation: 'The temperature is 20 degrees.'
+      }],
+      callModel, executeFunction, loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe(answer)
+    expect(coreMocks.prompt.mock.lastCall?.[1].toolChoice).toBe('auto')
+    expect(callModel).toHaveBeenCalledTimes(4)
+    expect(executeFunction).not.toHaveBeenCalled()
+
+    const reviewMessages = callModel.mock.calls[3]![0] as AgentToolTranscriptMessage[]
+
+    expect(reviewMessages.slice(0, -1).filter((message) => message.role === 'user'))
+      .toEqual([ownerMessage])
+  })
+
+  it('retains concrete completed outcomes when the provider cannot continue', async () => {
+    const savedRevision = 'Saved revision abc123 with the requested timestamp; its exact two-file scope is verified.'
+    const steps = [
+      { label: 'Save the revision', status: 'completed' as const, details: savedRevision },
+      { label: 'Activate the installed runtime', status: 'pending' as const }
+    ]
+    const callModel = vi.fn().mockRejectedValue(new AgentModelProviderError(
+      'Provider unavailable', false, CompletionFailureKind.Unavailable
+    ))
+    const executeFunction = vi.fn()
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Finish the runtime update.' }],
+      catalog: createCatalog(), initialTrackedSteps: steps,
+      initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: savedRevision
+      }],
+      callModel, executeFunction, loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('error')
+    expect(result.answer).toContain('temporarily unavailable')
+    expect(result.answer).toContain(savedRevision)
+    expect(result.answer).toContain('Remaining: Activate the installed runtime.')
+    expect(result.trackedSteps).toEqual(steps)
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it.each([1, 2])('delivers partial findings when the final revision is unavailable after %i operational turns', async (maxIterations) => {
+    const partialAnswer = 'Only one requested file is downloaded.'
+    const remainingWork = 'The remaining requested files have not been downloaded.'
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ toolCalls: [toolCall('first', CALLABLE_TOOL_NAME, { query: 'first-item' })] })
+      .mockResolvedValueOnce({ textContent: partialAnswer })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'continue', reason: remainingWork }) })
+      .mockResolvedValueOnce({ isTruncated: true, textContent: 'Only one' })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Download all requested files.' }], catalog: createCatalog(),
+      maxIterations, callModel,
+      executeFunction: vi.fn(async () => ({ execution: {
+        function: callable.qualifiedName, status: 'success', observation: 'First file exists; others remain.'
+      } })), loadAgentSkill: async () => null
+    })
+    expect(result.intent).toBe('blocked')
+    expect(result.answer).toContain(partialAnswer)
+    expect(result.answer).toContain(remainingWork)
+    expect(result.executionHistory).toHaveLength(1)
+    expect(callModel).toHaveBeenCalledTimes(4)
+    expect(JSON.parse(callModel.mock.calls[2]?.[0].at(-1).content)).toMatchObject({ remaining_operational_iterations: 0 })
+  })
+
+  it.each([
+    null,
+    { textContent: 'not valid JSON' },
+    { textContent: JSON.stringify({ status: 'complete', reason: 'Done.', out_of_scope_steps: ['Unknown step'] }) },
+    { textContent: JSON.stringify({ status: 'complete', reason: 'Done.', out_of_scope_steps: 'All steps' }) },
+    { textContent: '{"status":"complete","reason":"ok"}', isTruncated: true },
+    { toolCalls: [toolCall('unexpected', CALLABLE_TOOL_NAME, { query: 'unexpected' })] }
+  ])('delivers the answer intact and logs an unusable review verdict: %j', async (review) => {
+    const warning = vi.spyOn(LogHelper, 'warning').mockImplementation(() => {})
+    const executeFunction = vi.fn()
+    const answer = JSON.stringify({ resultPath: '/tmp/result.txt' })
+    const trackedSteps = [{
+      label: 'Save the result', status: 'completed' as const, details: 'Verified result at /tmp/result.txt.'
+    }]
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Save the result and return the path in JSON.' }],
+      catalog: createCatalog(),
+      initialExecutionHistory: [{ function: callable.qualifiedName, status: 'success', observation: 'Evidence.' }],
+      initialTrackedSteps: trackedSteps,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ textContent: answer })
+        .mockResolvedValueOnce(review)
+        .mockResolvedValueOnce(review),
+      executeFunction, loadAgentSkill: async () => null
+    })
+    expect(result.intent).toBe('error')
+    expect(result.answer).toBe(answer)
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('Agent completion review returned an unusable response'))
+    expect(result.trackedSteps).toEqual(trackedSteps)
+    expect(executeFunction).not.toHaveBeenCalled()
+  })
+
+  it('retries an unusable completion review before rejecting the proposed answer', async () => {
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: 'The OCR text is LEON AI 42.' })
+      .mockRejectedValueOnce(new Error('Provider temporarily unavailable'))
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'The OCR result is included.' }) })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Read the image text.' }], catalog: createCatalog(),
+      initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'OCR returned LEON AI 42.'
+      }],
+      callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe('The OCR text is LEON AI 42.')
+    expect(callModel).toHaveBeenCalledTimes(3)
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({ isCompletionReview: true, isCompletionReviewRetry: false })
+    expect(callModel.mock.calls[2]?.[2]).toMatchObject({ isCompletionReview: true, isCompletionReviewRetry: true })
+    expect(callModel.mock.calls[2]?.[0].at(-1)?.content).toContain('previous completion review response was unusable')
+  })
+
+  it.each(['complete', 'revise'])('reconciles unfinished plans when a %s verdict treats the work as done', async (status) => {
+    const prepareContinuation = vi.fn(async (state) => state.transcript)
+    const onPlanUpdated = vi.fn()
+    const completedStep = {
+      label: 'Find the files',
+      status: 'completed' as const,
+      details: 'The full inventory is saved.'
+    }
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({ textContent: 'Done.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status, reason: 'The work is complete.' }) })
+      .mockResolvedValueOnce({ toolCalls: [toolCall('finish-plan', AGENT_PLAN_TOOL_NAME, {
+        steps: [{ label: 'Verify the files', status: 'completed' }]
+      })] })
+      .mockResolvedValueOnce({ textContent: 'Files verified.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'Files and plan verified.' }) })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Verify the files.' }], catalog: createCatalog(),
+      initialTrackedSteps: [completedStep, { label: 'Verify the files', status: 'pending' }],
+      maxIterations: 3, finishingIterations: 2, callModel, prepareContinuation,
+      executeFunction: vi.fn(), loadAgentSkill: async () => null, onPlanUpdated
+    })
+    expect(prepareContinuation).toHaveBeenCalledOnce()
+    expect(JSON.parse(callModel.mock.calls[1]?.[0].at(-1).content)).toMatchObject({
+      remaining_operational_iterations: 2
+    })
+    expect(JSON.parse(callModel.mock.calls[4]?.[0].at(-1).content)).toMatchObject({
+      remaining_operational_iterations: 0
+    })
+    expect(result.intent).toBe('answer')
+    expect(result.trackedSteps).toEqual([
+      completedStep,
+      { label: 'Verify the files', status: 'completed' }
+    ])
+    expect(onPlanUpdated).toHaveBeenCalledExactlyOnceWith(result.trackedSteps)
+  })
+
+  it('keeps direct answers without tools on the fast path', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([])
+    const callModel = vi.fn().mockImplementation(async (_messages, tools) => {
+      const clarification = tools.find((tool: OpenAITool) => tool.function.name === AGENT_CLARIFICATION_TOOL_NAME)!
+      expect(clarification.function.parameters.properties).not.toHaveProperty('input')
+      expect(clarification.function.parameters.properties).not.toHaveProperty('ui')
+      expect(tools.some((tool: OpenAITool) => tool.function.name === 'load_ui')).toBe(true)
+      expect(JSON.stringify(tools)).not.toContain('"Generated"')
+      return { textContent: 'Pong.' }
+    })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Ping.' }], catalog: buildAgentToolCatalog(),
+      callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    expect(result.answer).toBe('Pong.')
+    expect(callModel).toHaveBeenCalledOnce()
+  })
+
+  it.each([1, 3])('keeps the finishing pass inside a %i-turn owner limit', async (limit) => {
+    let operationalTurns = 0
+    const prepareContinuation = vi.fn(async (state) => state.transcript)
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName, status: 'success', observation: 'Observed result.'
+    } }))
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Inspect the sources.' }],
+      catalog: createCatalog(), maxIterations: limit, finishingIterations: 16,
+      prepareContinuation, executeFunction, loadAgentSkill: async () => null,
+      callModel: async (_messages, _tools, options) => {
+        if (options.isFinalizationAttempt) return { textContent: 'Results collected.' }
+        operationalTurns += 1
+        return { toolCalls: [toolCall(`lookup-${operationalTurns}`, CALLABLE_TOOL_NAME, {
+          query: `source-${operationalTurns}`
+        })] }
+      }
+    })
+    expect(operationalTurns).toBe(limit)
+    expect(executeFunction).toHaveBeenCalledTimes(limit)
+    expect(prepareContinuation).toHaveBeenCalledTimes(limit > 1 ? 1 : 0)
+  })
+
+  it('keeps collection tracking available through one stable planning contract', async () => {
+    const catalog = createCatalog()
+    const steps = [{ label: 'Inspect requested collection', status: 'in_progress' }]
+    let turn = 0
+
+    catalog.tools.push(createAgentPlanTool(AGENT_PLAN_TOOL_NAME))
+    const initialSchema = JSON.stringify(catalog.tools)
+
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Retrieve the requested documents.' }],
+      catalog,
+      callModel: async (_messages, tools) => {
+        const planTool = tools.find(
+          (tool) => tool.function.name === AGENT_PLAN_TOOL_NAME
+        )
+        const schema = JSON.stringify(planTool?.function.parameters)
+
+        turn += 1
+
+        if (turn === 1) {
+          expect(schema).toContain('"collection"')
+          expect(JSON.stringify(tools)).toBe(initialSchema)
+
+          return {
+            toolCalls: [
+              toolCall('initialize-plan', AGENT_PLAN_TOOL_NAME, { steps })
+            ]
+          }
+        }
+
+        expect(schema).toContain('"collection"')
+        expect(schema).toContain('"enumeration"')
+        expect(JSON.stringify(tools)).toBe(initialSchema)
+
+        return {
+          toolCalls: [
+            toolCall('clarify', AGENT_CLARIFICATION_TOOL_NAME, {
+              question: 'Which account contains these documents?'
+            })
+          ]
+        }
+      },
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(turn).toBe(2)
+    expect(AGENT_PLAN_GUIDANCE).toContain(
+      'when work remains, set the next in_progress and include its operational call in the same response'
+    )
+    expect(AGENT_PLAN_GUIDANCE).toContain('At the final milestone, reconcile the plan without inventing another action')
+    expect(AGENT_PLAN_GUIDANCE).toContain(
+      'Do not start/report later work with a stale plan or batch historical completions at final reconciliation'
+    )
+    expect(AGENT_SYSTEM_PROMPT).not.toContain('Enumerate stable source identities')
+  })
+
+  it.each(['active', 'completed', 'absent'] as const)(
+    'reminds only stale active plans without changing evidence or blocking tools (%s)',
+    async (state) => {
+      const steps = state === 'absent' ? [] : [{
+        label: 'Resolve source items',
+        status: state === 'active' ? 'in_progress' as const : 'completed' as const
+      }]
+      const onPlanUpdated = vi.fn()
+      const reminders: number[] = []
+      let turn = 0
+      const catalog = createCatalog()
+
+      catalog.tools.push(createAgentPlanTool(AGENT_PLAN_TOOL_NAME))
+
+      const result = await runAgentLoop({
+        transcript: [{ role: 'user', content: 'Resolve these items.' }],
+        catalog,
+        initialTrackedSteps: steps,
+        callModel: async (_messages, tools, options) => {
+          const planTool = tools.find(
+            (tool) => tool.function.name === AGENT_PLAN_TOOL_NAME
+          )
+          const schema = JSON.stringify(planTool?.function.parameters)
+
+          expect(schema).toContain('"collection"')
+
+          turn += 1
+          if (options.requiresPlanReconciliation) {
+            reminders.push(turn)
+          }
+          if (turn === 10) {
+            return {
+              toolCalls: [
+                toolCall('clarify', AGENT_CLARIFICATION_TOOL_NAME, {
+                  question: 'Which of the two matching editions do you want?'
+                })
+              ]
+            }
+          }
+
+          return {
+            toolCalls: [
+              toolCall(`lookup-${turn}`, CALLABLE_TOOL_NAME, {
+                query: `item-${turn}`
+              })
+            ]
+          }
+        },
+        executeFunction: async (_callable, toolInput) => ({ execution: {
+          function: callable.qualifiedName, status: 'success',
+          requestedToolInput: toolInput, observation: 'Input delivered; outcome not yet verified.'
+        } }),
+        loadAgentSkill: async () => null, onPlanUpdated
+      })
+      expect(reminders).toEqual(state === 'active' ? [5, 9] : [])
+      expect(result.trackedSteps).toEqual(steps)
+      expect(onPlanUpdated).not.toHaveBeenCalled()
+      expect(result.executionHistory).toHaveLength(9)
+    }
+  )
+
+  it('resets plan reminders on accepted updates but not rejected updates', async () => {
+    const steps = [{ label: 'Resolve source items', status: 'in_progress' as const }]
+    const reminders: number[] = []
+    let turn = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Resolve these items.' }],
+      catalog: createCatalog(), initialTrackedSteps: steps,
+      callModel: async (_messages, _tools, options) => {
+        turn += 1
+        if (options.requiresPlanReconciliation) reminders.push(turn)
+        if (turn === 4) return { toolCalls: [toolCall('accepted', AGENT_PLAN_TOOL_NAME, {
+          steps: [{ ...steps[0], details: 'Still resolving the final source item.' }]
+        })] }
+        if (turn === 8) return { toolCalls: [toolCall('rejected', AGENT_PLAN_TOOL_NAME, { steps: [] })] }
+        if (turn === 10) return { toolCalls: [toolCall('clarify', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'Which edition do you want?'
+        })] }
+        return { toolCalls: [toolCall(`lookup-${turn}`, CALLABLE_TOOL_NAME, { query: `item-${turn}` })] }
+      },
+      executeFunction: async (_callable, toolInput) => ({ execution: {
+        function: callable.qualifiedName, status: 'success',
+        requestedToolInput: toolInput, observation: 'Inspected source.'
+      } }),
+      loadAgentSkill: async () => null
+    })
+    expect(reminders).toEqual([10])
+    expect(result.trackedSteps).toEqual([{ ...steps[0], details: 'Still resolving the final source item.' }])
+  })
+
+  it('blocks an ineffective computer-use retry before executing the tool', async () => {
+    const catalog = createCatalog()
+    const input = { pid: 42, window_id: 7, x: 500, y: 300 }
+    const computerCallable: AgentCallableFunction = {
+      ...callable,
+      qualifiedName: 'computer_use.cua.click',
+      toolkitId: 'computer_use',
+      toolId: 'cua',
+      functionName: 'click',
+      functionConfig: {
+        description: 'Click an observed control.',
+        deduplicate_calls: false,
+        parameters: {
+          type: 'object',
+          properties: Object.fromEntries(Object.keys(input).map((key) => [key, { type: 'number' }]))
+        }
+      }
+    }
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, computerCallable)
+    const executeFunction = vi.fn()
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Fill the form without submitting.' }],
+      catalog,
+      initialExecutionHistory: Array.from({ length: 2 }, () => ({
+        function: computerCallable.qualifiedName,
+        status: 'success',
+        requestedToolInput: JSON.stringify(input),
+        observation: JSON.stringify({
+          result: { effect: 'unverifiable' },
+          post_action_state: { visual_state_id: 'unchanged' }
+        })
+      })),
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ toolCalls: [toolCall('retry', CALLABLE_TOOL_NAME, input)] })
+        .mockResolvedValueOnce({ textContent: 'The form remains incomplete.' }),
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+    expect(executeFunction).not.toHaveBeenCalled()
+    expect(result.transcript).toContainEqual(expect.objectContaining({
+      role: 'tool', toolCallId: 'retry', content: expect.stringContaining('retry blocked')
+    }))
+    expect(result.executionHistory).toHaveLength(2)
+  })
+
+  it('keeps tool calls and results in one transcript until the final answer', async () => {
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Find the answer.' }
+    ]
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript,
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('call-1', CALLABLE_TOOL_NAME, { query: 'Leon' })
+            ]
+          }
+        }
+
+        expect(messages.at(-2)).toMatchObject({
+          role: 'assistant',
+          toolCalls: [
+            {
+              id: 'call-1',
+              function: { name: CALLABLE_TOOL_NAME }
+            }
+          ]
+        })
+        expect(messages.at(-1)).toEqual({
+          role: 'tool',
+          toolCallId: 'call-1',
+          toolName: CALLABLE_TOOL_NAME,
+          content: 'Found Leon.'
+        })
+        return { textContent: 'Leon was found.' }
+      },
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Found Leon.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe('Leon was found.')
+    expect(result.executionHistory).toHaveLength(1)
+    expect(result.executionHistory[0]).toMatchObject({
+      startedAt: expect.any(Number),
+      completedAt: expect.any(Number),
+      durationMs: expect.any(Number)
+    })
+    expect(result.transcript).toBe(transcript)
+  })
+
+  it('keeps visual files returned by a tool in the model transcript', async () => {
+    let modelTurn = 0
+
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Inspect the screen.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('capture-1', CALLABLE_TOOL_NAME, { query: 'screen' })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          toolCallId: 'capture-1',
+          files: [
+            {
+              dataBase64: 'aW1hZ2U=',
+              mediaType: 'image/png',
+              visualDetail: 'high'
+            }
+          ]
+        })
+        return { textContent: 'The screen is visible.' }
+      },
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Screen captured.'
+        },
+        modelFiles: [
+          {
+            dataBase64: 'aW1hZ2U=',
+            mediaType: 'image/png',
+            visualDetail: 'high'
+          }
+        ]
+      }),
+      loadAgentSkill: async () => null
+    })
+  })
+
+  it('returns validation failures as observations so the model can recover', async () => {
+    const executeFunction = vi.fn()
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Run it.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('invalid', CALLABLE_TOOL_NAME, { query: 42 })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: expect.stringContaining('does not match')
+        })
+        return { textContent: 'I could not run it with that input.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).not.toHaveBeenCalled()
+    expect(result.intent).toBe('answer')
+  })
+
+  it('separates a generated title from executable tool arguments', async () => {
+    const executeFunction = vi.fn(
+      async (
+        _callable: AgentCallableFunction,
+        toolInput: string
+      ) => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Desktop files listed.',
+          requestedToolInput: toolInput
+        }
+      })
+    )
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'List my desktop files.' }],
+      catalog: createCatalog(),
+      callModel: async () => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('list-desktop', CALLABLE_TOOL_NAME, {
+                query: '~/Desktop',
+                [AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]:
+                  'List files on ~/Desktop'
+              })
+            ]
+          }
+        }
+
+        return { textContent: 'The desktop files were listed.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledWith(
+      callable,
+      JSON.stringify({ query: '~/Desktop' }),
+      'List files on ~/Desktop',
+      'list-desktop'
+    )
+    expect(result.executionHistory[0]).toMatchObject({
+      toolCallTitle: 'List files on ~/Desktop',
+      requestedToolInput: JSON.stringify({ query: '~/Desktop' })
+    })
+  })
+
+  it('compacts context and disables reasoning for one empty-output recovery', async () => {
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({ textContent: '' })
+      .mockResolvedValueOnce({ textContent: 'Recovered answer.' })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(callModel.mock.calls[0]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: expect.any(Number),
+      isRecoveryAttempt: false
+    })
+    expect(callModel.mock.calls[1]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: expect.any(Number),
+      isRecoveryAttempt: true
+    })
+    expect(result.answer).toBe('Recovered answer.')
+  })
+
+  it('keeps a warned computer-use failure parseable under context pressure', async () => {
+    const name = 'computer_use__cua__click'
+    const cuaCallable: AgentCallableFunction = {
+      ...callable, qualifiedName: 'computer_use.cua.click',
+      toolkitId: 'computer_use', toolId: 'cua', functionName: 'click'
+    }
+    const catalog = createCatalog()
+    catalog.functionsByToolName = new Map([[name, cuaCallable]])
+    const observation = JSON.stringify({
+      status: 'error', message: 'Background delivery unavailable.',
+      data: { output: { error_code: 'background_unavailable' } },
+      output_log_path: '/tmp/cua-refusal.log'
+    })
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Operate the app.' }],
+      catalog,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ toolCalls: [toolCall('failed-click', name, { query: 'target' })] })
+        .mockResolvedValueOnce({ textContent: 'The target refused background input.' }),
+      executeFunction: async () => ({ execution: {
+        function: cuaCallable.qualifiedName, status: 'error', observation,
+        requestedToolInput: JSON.stringify({ query: 'target' })
+      } }),
+      loadAgentSkill: async () => null
+    })
+    const toolResult = result.transcript.find((message) => message.role === 'tool')!
+    expect(JSON.parse(toolResult.content)).toMatchObject({
+      status: 'error', data: { output: { error_code: 'background_unavailable' } },
+      computer_use_convergence: expect.stringContaining('background delivery is unavailable')
+    })
+    const context = prepareAgentModelContext({
+      transcript: result.transcript, systemPrompt: '', tools: [],
+      compactionTriggerTokens: 1, forceCompaction: true
+    })
+    const history = JSON.stringify(context.transcript)
+    expect(history).toContain('error')
+    expect(history).toContain('/tmp/cua-refusal.log')
+  })
+
+  it('keeps operational model options unchanged near the iteration limit', async () => {
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('collect-evidence', CALLABLE_TOOL_NAME, { query: 'Leon' })
+        ]
+      })
+      .mockResolvedValueOnce({ textContent: 'Supported answer.' })
+
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      maxIterations: 9,
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Evidence collected.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel.mock.calls[0]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: 9,
+      isRecoveryAttempt: false
+    })
+    expect(callModel.mock.calls[1]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: 8,
+      isRecoveryAttempt: false
+    })
+  })
+
+  it('retries one provider failure under context pressure', async () => {
+    const onProgressMessage = vi.fn()
+    const callModel = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new AgentModelProviderError('Context pressure.', true)
+      )
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('compact-context-tool', CALLABLE_TOOL_NAME, {
+            query: 'Leon'
+          })
+        ]
+      })
+      .mockResolvedValueOnce({ textContent: 'Recovered from compact context.' })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      onProgressMessage,
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Compact evidence.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel.mock.calls[1]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: expect.any(Number),
+      isRecoveryAttempt: true,
+      isContextRecoveryAttempt: true
+    })
+    expect(callModel.mock.calls[2]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: expect.any(Number),
+      isRecoveryAttempt: false,
+      isContextRecoveryAttempt: true
+    })
+    expect(result.answer).toBe('Recovered from compact context.')
+    expect(onProgressMessage).toHaveBeenCalledWith(
+      'The saved context needs to be reduced. I am rebuilding it from the retained sources and retrying once.'
+    )
+  })
+
+  it('recovers before executing a truncated tool-call batch', async () => {
+    const executeFunction = vi.fn()
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('partial-call', CALLABLE_TOOL_NAME, { query: 'partial' })
+        ],
+        isTruncated: true
+      })
+      .mockResolvedValueOnce({ textContent: 'Recovered without partial work.' })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(callModel.mock.calls[1]?.[2]).toEqual({
+      elapsedMs: expect.any(Number), remainingIterations: expect.any(Number),
+      isRecoveryAttempt: true,
+      isOutputRecoveryAttempt: true
+    })
+    expect(executeFunction).not.toHaveBeenCalled()
+    expect(result.answer).toBe('Recovered without partial work.')
+  })
+
+  it('retries a truncated completion instead of returning partial text', async () => {
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        textContent: 'Partial answer',
+        isTruncated: true
+      })
+      .mockResolvedValueOnce({ textContent: 'Complete answer.' })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Explain it.' }],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(result.answer).toBe('Complete answer.')
+    expect(result.transcript).not.toContainEqual({
+      role: 'assistant',
+      content: 'Partial answer'
+    })
+  })
+
+  it('pauses with the complete transcript when clarification is required', async () => {
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Send it.' }],
+      catalog: createCatalog(),
+      callModel: async () => ({
+        toolCalls: [
+          toolCall('clarify-1', AGENT_CLARIFICATION_TOOL_NAME, {
+            question: 'Which recipient should I use?'
+          })
+        ]
+      }),
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadAgentSkill: async () => null
+    })
+
+    expect(result).toMatchObject({
+      intent: 'clarification',
+      answer: 'Which recipient should I use?'
+    })
+    expect(result.transcript.at(-1)).toEqual({
+      role: 'tool',
+      toolCallId: 'clarify-1',
+      toolName: AGENT_CLARIFICATION_TOOL_NAME,
+      content: 'Clarification requested. Wait for the owner response.'
+    })
+  })
+
+  it('continues from tool evidence when review rejects an unnecessary clarification', async () => {
+    const ownerMessage = {
+      role: 'user' as const,
+      content: 'Check why the previous turn missed the cache.'
+    }
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('unnecessary-pause', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'test'
+        })]
+      })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'continue',
+        reason: 'No owner input is missing. Inspect the available usage logs.'
+      }) })
+      .mockImplementationOnce(async (messages, _tools, options) => {
+        expect(options.isCompletionReview).toBeUndefined()
+        expect(messages.at(-1)?.content).toContain('No owner input is missing')
+        expect(JSON.stringify(messages)).not.toContain('<clarification_review>')
+
+        return {
+          toolCalls: [toolCall('inspect-usage', CALLABLE_TOOL_NAME, {
+            query: 'usage logs'
+          })]
+        }
+      })
+      .mockResolvedValueOnce({ textContent: 'The usage logs report a cold cache.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete', reason: 'The inspected logs support the answer.'
+      }) })
+    const executeFunction = vi.fn(async () => ({ execution: {
+      function: callable.qualifiedName,
+      status: 'success',
+      observation: 'The usage logs report a cold cache.'
+    } }))
+
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [ownerMessage],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe('The usage logs report a cold cache.')
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({ isCompletionReview: true })
+    const review = JSON.parse(callModel.mock.calls[1]?.[0].at(-1).content)
+
+    expect(review.review_intent).toBe('clarification')
+    expect(review.review_instructions).toContain('<clarification_review>')
+
+    const answerReviewMessages = callModel.mock.calls[4]![0] as AgentToolTranscriptMessage[]
+
+    expect(answerReviewMessages.slice(0, -1).filter((message) => message.role === 'user'))
+      .toEqual([ownerMessage])
+  })
+
+  it.each([false, true])('accepts a reviewed clarification with unfinished work at the iteration limit=%s', async (atLimit) => {
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('missing-recipient', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'Which recipient should I use?'
+        })]
+      })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({
+        status: 'complete', reason: 'The recipient is required and only the owner can select it.'
+      }) })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Send the document.' }],
+      catalog: createCatalog(),
+      initialTrackedSteps: [{ label: 'Send the document', status: 'pending' }],
+      maxIterations: atLimit ? 0 : 1,
+      callModel,
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('clarification')
+    expect(result.answer).toBe('Which recipient should I use?')
+    expect(result.trackedSteps[0]?.status).toBe('pending')
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({ isCompletionReview: true })
+  })
+
+  it.each([null, 'continue'])('preserves work instead of pausing on an unapproved clarification at the iteration limit: %s', async (verdict) => {
+    const callModel = vi.fn()
+      .mockResolvedValueOnce({
+        toolCalls: [toolCall('unapproved-pause', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'May I continue?'
+        })]
+      })
+      .mockResolvedValue(verdict === null ? null : { textContent: JSON.stringify({
+        status: verdict, reason: 'The owner has already authorized this work.'
+      }) })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Inspect the logs.' }],
+      catalog: createCatalog(),
+      maxIterations: 0,
+      callModel,
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('error')
+    expect(result.answer).toContain('progress')
+    expect(result.answer).not.toContain('May I continue?')
+    expect(callModel.mock.calls[1]?.[2]).toMatchObject({ isCompletionReview: true })
+  })
+
+  it.each(['before', 'after'])(
+    'consumes tool evidence before accepting clarification emitted %s another call',
+    async (position) => {
+      const clarification = toolCall('clarify-recipient', AGENT_CLARIFICATION_TOOL_NAME, {
+        question: 'Which recipient should I use?'
+      })
+      const lookup = toolCall('lookup-recipient', CALLABLE_TOOL_NAME, {
+        query: 'recipient'
+      })
+      const observation = 'The requested recipient is Alice.'
+      const executeFunction = vi.fn(async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation
+        }
+      }))
+      const callModel = vi.fn()
+        .mockResolvedValueOnce({
+          toolCalls: position === 'before'
+            ? [clarification, lookup]
+            : [lookup, clarification]
+        })
+        .mockImplementationOnce(async (messages: AgentToolTranscriptMessage[]) => {
+          expect(messages).toContainEqual({
+            role: 'tool',
+            toolCallId: lookup.id,
+            toolName: CALLABLE_TOOL_NAME,
+            content: observation
+          })
+          expect(messages).toContainEqual({
+            role: 'tool',
+            toolCallId: clarification.id,
+            toolName: AGENT_CLARIFICATION_TOOL_NAME,
+            content: expect.stringContaining('Clarification request rejected:')
+          })
+
+          return { textContent: 'The recipient is Alice.' }
+        })
+
+      const result = await runAgentLoop({
+        transcript: [{ role: 'user', content: 'Find the requested recipient.' }],
+        catalog: createCatalog(),
+        callModel,
+        executeFunction,
+        loadAgentSkill: async () => null
+      })
+
+      expect(executeFunction).toHaveBeenCalledTimes(1)
+      expect(callModel).toHaveBeenCalledTimes(2)
+      expect(result).toMatchObject({
+        intent: 'answer',
+        answer: 'The recipient is Alice.'
+      })
+      expect(result.transcript.filter((message) => message.role === 'tool'))
+        .toHaveLength(2)
+    }
+  )
+
+  it.each(['answer', 'cancelled'])(
+    'allows the %s outcome at the iteration limit without further operational work',
+    async (intent) => {
+      const callModel = vi.fn(async (messages, tools, options) => {
+        if (!options.isFinalizationAttempt) {
+          return {
+            toolCalls: [
+              toolCall('lookup-before-limit', CALLABLE_TOOL_NAME, {
+                query: 'Leon'
+              })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: 'Found enough evidence.'
+        })
+        expect(tools.map((tool) => tool.function.name)).toEqual([
+          AGENT_CLARIFICATION_TOOL_NAME,
+          AGENT_CANCELLATION_TOOL_NAME
+        ])
+        const completion = intent === 'cancelled'
+          ? { toolCalls: [toolCall('cancel-limit', AGENT_CANCELLATION_TOOL_NAME, {
+              acknowledgment: 'Stopped.'
+            })] }
+          : { output: 'Here is the complete supported answer.' }
+        coreMocks.prompt.mockResolvedValueOnce(completion)
+        const duty = new ReActLLMDuty({ input: 'Find the answer.' })
+        Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+        const result = await duty['callAgentModel'](
+          messages, AGENT_SYSTEM_PROMPT, tools, options
+        )
+        const request = coreMocks.prompt.mock.lastCall?.[1]
+        expect(request.toolChoice).toBe('auto')
+        expect(request.tools).toEqual(tools)
+
+        return result
+      })
+
+      const result = await runAgentLoop({
+        transcript: [{ role: 'user', content: 'Find the answer.' }],
+        catalog: createCatalog(),
+        maxIterations: 1,
+        callModel,
+        executeFunction: async () => ({
+          execution: {
+            function: callable.qualifiedName,
+            status: 'success',
+            observation: 'Found enough evidence.',
+            requestedToolInput: JSON.stringify({ query: 'Leon' })
+          }
+        }),
+        loadAgentSkill: async () => null
+      })
+
+      expect(callModel).toHaveBeenCalledTimes(2)
+      expect(callModel.mock.calls[1]?.[2]).toEqual({
+        isRecoveryAttempt: false,
+        isFinalizationAttempt: true
+      })
+      expect(result.intent).toBe(intent)
+      expect(result.answer).toBe(intent === 'cancelled'
+        ? 'Stopped.'
+        : 'Here is the complete supported answer.')
+    }
+  )
+
+  it('preserves clarification for missing owner information at the iteration limit', async () => {
+    const callModel = vi.fn(async (_messages, _tools, options) => {
+      if (!options.isFinalizationAttempt) {
+        return {
+          toolCalls: [
+            toolCall('lookup-before-pause', CALLABLE_TOOL_NAME, {
+              query: 'Leon'
+            })
+          ]
+        }
+      }
+
+      return {
+        toolCalls: [
+          toolCall('missing-source', AGENT_CLARIFICATION_TOOL_NAME, {
+            explanation: 'The remaining document has no supplied path.',
+            alternatives: [
+              'Provide its path.',
+              'Attach the document.'
+            ],
+            question: 'Where is the remaining document?'
+          })
+        ]
+      }
+    })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Verify every source.' }],
+      catalog: createCatalog(),
+      maxIterations: 1,
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'The first source is verified.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('clarification')
+    expect(result.answer).toContain(
+      'The remaining document has no supplied path.'
+    )
+    expect(result.answer).toContain(
+      '- Provide its path.'
+    )
+    expect(result.answer).toContain('Where is the remaining document?')
+    expect(result.answer).not.toContain('May I continue')
+    expect(result.transcript.at(-1)).toMatchObject({
+      role: 'tool',
+      toolName: AGENT_CLARIFICATION_TOOL_NAME
+    })
+  })
+
+  it('falls back to a resumable continuation when finalization fails', async () => {
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('lookup-before-fallback', CALLABLE_TOOL_NAME, {
+            query: 'Leon'
+          })
+        ]
+      })
+      .mockResolvedValueOnce(null)
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: '<user_request>Finish this request.</user_request><context_manifest>CONTEXT_CANARY_7812</context_manifest>' }],
+      catalog: createCatalog(),
+      maxIterations: 1,
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Partial progress saved.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('error')
+    expect(callModel).toHaveBeenCalledTimes(3)
+    expect(result.answer).not.toContain('CONTEXT_CANARY_7812')
+    expect(result.answer).not.toContain('context_manifest')
+    expect(result.answer).not.toContain('Partial progress saved.')
+    expect(result.executionHistory[0]?.observation).toBe('Partial progress saved.')
+    expect(result.transcript[0]?.content).toContain('CONTEXT_CANARY_7812')
+    expect(result.answer).toContain(
+      'Check the saved progress and continue the unfinished task'
+    )
+    expect(result.answer).not.toContain('May I continue')
+  })
+
+  it('retries failed finalization from a bounded evidence-only transcript', async () => {
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('lookup-before-recovery', CALLABLE_TOOL_NAME, {
+            query: 'Leon'
+          })
+        ]
+      })
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(async (messages, tools, options) => {
+        expect(messages).toHaveLength(1)
+        expect(messages[0]?.content).toContain('<original_owner_request>')
+        expect(messages[0]?.content).toContain('Verified evidence.')
+        expect(tools.map((tool) => tool.function.name)).toEqual([
+          AGENT_CLARIFICATION_TOOL_NAME,
+          AGENT_CANCELLATION_TOOL_NAME
+        ])
+        expect(options).toEqual({
+          isRecoveryAttempt: true,
+          isFinalizationAttempt: true,
+          isContextRecoveryAttempt: true
+        })
+        return { textContent: 'Recovered evidence-based answer.' }
+      })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      maxIterations: 1,
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Verified evidence.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toBe('Recovered evidence-based answer.')
+  })
+
+  it('rejects hallucinated operational tools during finalization', async () => {
+    const executeFunction = vi.fn().mockResolvedValue({
+      execution: {
+        function: callable.qualifiedName,
+        status: 'success',
+        observation: 'Unexpected execution.',
+        requestedToolInput: JSON.stringify({ query: 'Leon' })
+      }
+    })
+    const callModel = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('allowed-before-checkpoint', CALLABLE_TOOL_NAME, {
+            query: 'Leon'
+          })
+        ]
+      })
+      .mockResolvedValueOnce({
+        toolCalls: [
+          toolCall('hallucinated-final-tool', CALLABLE_TOOL_NAME, {
+            query: 'Leon'
+          })
+        ]
+      })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Finish this request.' }],
+      catalog: createCatalog(),
+      maxIterations: 1,
+      callModel,
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledTimes(1)
+    expect(callModel).toHaveBeenCalledTimes(3)
+    expect(result.intent).toBe('error')
+    expect(result.answer).not.toContain('Unexpected execution.')
+    expect(result.executionHistory[0]?.observation).toBe('Unexpected execution.')
+    expect(result.answer).not.toContain('May I continue')
+  })
+
+  it('preserves progress and reports the current provider failure after context recovery', async () => {
+    const callModel = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new AgentModelProviderError('Context pressure.', true)
+      )
+      .mockRejectedValueOnce(new Error('Provider still unavailable.'))
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Prepare the security report.' }],
+      catalog: createCatalog(),
+      initialExecutionHistory: [
+        {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'TLS configuration verified.',
+          stepLabel: 'Verify TLS'
+        }
+      ],
+      initialTrackedSteps: [
+        { label: 'Verify TLS', status: 'completed' },
+        { label: 'Review unresolved findings', status: 'in_progress' }
+      ],
+      callModel,
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('error')
+    expect(result.answer).toContain('model provider failed')
+    expect(result.answer).not.toContain('task context')
+    expect(result.executionHistory[0]?.observation).toBe('TLS configuration verified.')
+    expect(result.answer).toContain(
+      'Reported progress: 1/2 steps completed.'
+    )
+    expect(result.answer).toContain(
+      'Remaining: Review unresolved findings.'
+    )
+  })
+
+  it('honors direct tool handoffs for explicitly forced tools', async () => {
+    const callModel = vi.fn().mockResolvedValue({
+      toolCalls: [
+        toolCall('terminal-1', CALLABLE_TOOL_NAME, { query: 'Leon' })
+      ]
+    })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Run it.' }],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Done.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        },
+        handoffSignal: {
+          intent: 'answer',
+          draft: 'The tool completed the request.'
+        }
+      }),
+      loadAgentSkill: async () => null,
+      allowDirectAnswerHandoff: true
+    })
+
+    expect(callModel).toHaveBeenCalledOnce()
+    expect(result.answer).toBe('The tool completed the request.')
+    expect(result.intent).toBe('answer')
+  })
+
+  it('stops immediately when a tool requires owner action', async () => {
+    const callModel = vi.fn().mockResolvedValue({
+      toolCalls: [
+        toolCall('owner-action-1', CALLABLE_TOOL_NAME, { query: 'Leon' })
+      ]
+    })
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Open the browser.' }],
+      catalog: createCatalog(),
+      callModel,
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'error',
+          observation: 'Browser authorization is required.'
+        },
+        handoffSignal: {
+          intent: 'clarification',
+          draft: 'Enable browser authorization, then tell me to retry.'
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(callModel).toHaveBeenCalledOnce()
+    expect(result.intent).toBe('clarification')
+    expect(result.answer).toBe(
+      'Enable browser authorization, then tell me to retry.'
+    )
+  })
+
+  it('keeps ordinary tool answers as observations until the model finishes', async () => {
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Complete both steps.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('answer-1', CALLABLE_TOOL_NAME, { query: 'Leon' })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: 'First step complete.'
+        })
+        return { textContent: 'Both steps are complete.' }
+      },
+      executeFunction: async () => ({
+        execution: {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'First step complete.',
+          requestedToolInput: JSON.stringify({ query: 'Leon' })
+        },
+        handoffSignal: {
+          intent: 'answer',
+          draft: 'First step complete.'
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(modelTurn).toBe(2)
+    expect(result.answer).toBe('Both steps are complete.')
+  })
+
+  it('limits parallel tool calls and continues without owner input', async () => {
+    const executeFunction = vi.fn(async (_callable, toolInput: string) => ({
+      execution: {
+        function: callable.qualifiedName,
+        status: 'success',
+        observation: `Completed ${toolInput}.`,
+        requestedToolInput: toolInput
+      }
+    }))
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Run every lookup.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: Array.from(
+              { length: AGENT_MAX_PARALLEL_TOOL_CALLS + 4 },
+              (_, index) =>
+                toolCall(`lookup-${index}`, CALLABLE_TOOL_NAME, {
+                  query: `query-${index}`
+                })
+            )
+          }
+        }
+
+        const assistantCall = messages.findLast(
+          (message) => message.role === 'assistant' && message.toolCalls
+        )
+        expect(assistantCall?.toolCalls).toHaveLength(
+          AGENT_MAX_PARALLEL_TOOL_CALLS
+        )
+        expect(assistantCall?.content).toContain('deferred 4')
+        return { textContent: 'The retained batch is complete.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledTimes(
+      AGENT_MAX_PARALLEL_TOOL_CALLS
+    )
+    expect(modelTurn).toBe(2)
+    expect(result.answer).toBe('The retained batch is complete.')
+  })
+
+  it('keeps optional plans and Agent Skills inside the same loop', async () => {
+    const onPlanUpdated = vi.fn()
+    const onAgentSkillLoaded = vi.fn()
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Complete the workflow.' }],
+      catalog: createCatalog(),
+      callModel: async () => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('plan-1', AGENT_PLAN_TOOL_NAME, {
+                steps: [
+                  { label: 'Inspect source', status: 'in_progress' }
+                ]
+              })
+            ]
+          }
+        }
+        if (modelTurn === 2) {
+          return {
+            toolCalls: [
+              toolCall('skill-1', AGENT_SKILL_TOOL_NAME, {
+                skill_id: 'video-inspection'
+              })
+            ]
+          }
+        }
+        if (modelTurn === 3) return { toolCalls: [toolCall('plan-2', AGENT_PLAN_TOOL_NAME, {
+          steps: [{ label: 'Inspect source', status: 'completed' }]
+        })] }
+        return { textContent: 'Workflow complete.' }
+      },
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadAgentSkill: async () => ({
+        id: 'video-inspection',
+        name: 'Video Inspection',
+        description: 'Inspect a source video.',
+        rootPath: '/tmp/video-inspection',
+        skillPath: '/tmp/video-inspection/SKILL.md',
+        instructions: 'Inspect the direct source first.'
+      }),
+      onPlanUpdated,
+      onAgentSkillLoaded
+    })
+
+    expect(onPlanUpdated).toHaveBeenCalledWith([
+      { label: 'Inspect source', status: 'in_progress' }
+    ])
+    expect(onAgentSkillLoaded).toHaveBeenCalledOnce()
+    expect(result.answer).toBe('Workflow complete.')
+  })
+
+  it.each([
+    {
+      reason: 'the active experience limit',
+      result: ExperienceLoadLimit.Count,
+      observation: 'This task is at its active experience limit. Continue with loaded guidance or use tools.'
+    },
+    {
+      reason: 'the remaining byte budget',
+      result: ExperienceLoadLimit.Bytes,
+      observation: 'This experience is too large for the task’s remaining guidance budget. Continue with loaded guidance or use tools.'
+    },
+    {
+      reason: 'an unavailable experience',
+      result: null,
+      observation: `Agent Skill "${EXPERIENCE_PREFIX}service-recovery" is not available.`
+    }
+  ])('reports $reason in the experience load result', async ({ result, observation }) => {
+    const skillId = `${EXPERIENCE_PREFIX}service-recovery`
+
+    const loop = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Recover the service.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        if (messages.at(-1)?.role === 'user') {
+          return {
+            toolCalls: [toolCall('experience-load', AGENT_SKILL_TOOL_NAME, { skill_id: skillId })]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          toolCallId: 'experience-load',
+          content: observation
+        })
+        return { textContent: 'I’ll continue with the available guidance.' }
+      },
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => result
+    })
+
+    expect(loop.answer).toBe('I’ll continue with the available guidance.')
+  })
+
+  it('blocks an identical tool call and reuses its prior observation', async () => {
+    const onToolCallSkipped = vi.fn()
+    const executeFunction = vi.fn().mockResolvedValue({
+      execution: {
+        function: callable.qualifiedName,
+        status: 'success',
+        observation: 'Found once.',
+        requestedToolInput: JSON.stringify({ query: 'Leon' })
+      }
+    })
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Find Leon.' }],
+      catalog: createCatalog(),
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn <= 2) {
+          return {
+            toolCalls: [
+              toolCall(`lookup-${modelTurn}`, CALLABLE_TOOL_NAME, {
+                query: 'Leon'
+              })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: expect.stringContaining('Duplicate call blocked')
+        })
+        return { textContent: 'I reused the first result.' }
+      },
+      executeFunction,
+      onToolCallSkipped,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledOnce()
+    expect(onToolCallSkipped).toHaveBeenCalledWith(
+      'lookup-2', expect.stringContaining('Duplicate call blocked')
+    )
+    expect(result.answer).toBe('I reused the first result.')
+  })
+
+  it.each([
+    { readOnly: true, executions: 5, skipped: 1 },
+    { readOnly: false, executions: 4, skipped: 2 }
+  ])('reloads evicted visual evidence only for read-only calls (read-only: $readOnly)', async ({ readOnly, executions, skipped }) => {
+    const catalog = createCatalog()
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable, functionConfig: { ...callable.functionConfig, read_only: readOnly }
+    })
+    const sources = ['first', 'second', 'third', 'fourth', 'first', 'first']
+    const onToolCallSkipped = vi.fn()
+    const executeFunction = vi.fn(async (_callable, input: string) => ({
+      execution: {
+        function: callable.qualifiedName, status: 'success',
+        observation: 'Visual source loaded.', requestedToolInput: input
+      },
+      modelFiles: [{ dataBase64: 'aW1hZ2U=', mediaType: 'image/png' }]
+    }))
+    let turn = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Compare the visual sources.' }],
+      catalog,
+      callModel: async (messages) => {
+        if (turn === 4) {
+          const original = retainRecentToolImages(messages).find((message) =>
+            message.role === 'tool' && message.toolCallId === 'source-1'
+          )
+          expect(original).not.toHaveProperty('files')
+        }
+
+        const source = sources[turn]
+        turn += 1
+        return source
+          ? { toolCalls: [toolCall(`source-${turn}`, CALLABLE_TOOL_NAME, { query: source })] }
+          : { textContent: 'The visual comparison is complete.' }
+      },
+      executeFunction, onToolCallSkipped, loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledTimes(executions)
+    expect(onToolCallSkipped).toHaveBeenCalledTimes(skipped)
+    expect(onToolCallSkipped).toHaveBeenLastCalledWith(
+      'source-6', expect.stringContaining('Duplicate call blocked')
+    )
+    expect(result.transcript.find((message) =>
+      message.role === 'tool' && message.toolCallId === 'source-5'
+    )).toMatchObject(readOnly
+      ? { files: [{ mediaType: 'image/png' }] }
+      : { content: expect.stringContaining('Duplicate call blocked') })
+    expect(result.intent).toBe('answer')
+  })
+
+  it.each(['compacted result', 'missing attachments', 'legacy checkpoint'])(
+    'reloads read-only evidence after a %s', async (state) => {
+      const catalog = createCatalog()
+      catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+        ...callable, functionConfig: { ...callable.functionConfig, read_only: true }
+      })
+      const input = { query: 'original' }
+      const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Inspect the source again.' }]
+      if (state !== 'compacted result') {
+        transcript.push(
+          { role: 'assistant', content: '', toolCalls: [toolCall('original', CALLABLE_TOOL_NAME, input)] },
+          { role: 'tool', toolCallId: 'original', toolName: CALLABLE_TOOL_NAME, content: 'Source metadata.' }
+        )
+      }
+      const executeFunction = vi.fn(async () => ({
+        execution: {
+          function: callable.qualifiedName, status: 'success',
+          observation: 'Source inspected.', requestedToolInput: JSON.stringify(input)
+        }
+      }))
+
+      await runAgentLoop({
+        transcript, catalog,
+        initialExecutionHistory: [{
+          function: callable.qualifiedName, status: 'success',
+          observation: 'Source metadata.', requestedToolInput: JSON.stringify(input),
+          ...(state === 'legacy checkpoint' ? {} : { toolCallId: 'original', modelFileCount: 1 })
+        }],
+        callModel: vi.fn()
+          .mockResolvedValueOnce({ toolCalls: [toolCall('reload', CALLABLE_TOOL_NAME, input)] })
+          .mockResolvedValueOnce({ textContent: 'Source verified.' }),
+        executeFunction, loadAgentSkill: async () => null
+      })
+
+      expect(executeFunction).toHaveBeenCalledOnce()
+    }
+  )
+
+  it('allows repeated successful calls when deduplication is disabled', async () => {
+    const repeatableCallable: AgentCallableFunction = {
+      ...callable,
+      functionConfig: {
+        ...callable.functionConfig,
+        deduplicate_calls: false
+      }
+    }
+    const repeatableCatalog: AgentToolCatalog = {
+      ...createCatalog(),
+      functionsByToolName: new Map([
+        [CALLABLE_TOOL_NAME, repeatableCallable]
+      ])
+    }
+    const executeFunction = vi.fn().mockResolvedValue({
+      execution: {
+        function: repeatableCallable.qualifiedName,
+        status: 'success',
+        observation: 'Current state.',
+        requestedToolInput: JSON.stringify({ query: 'Leon' })
+      }
+    })
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Refresh the state twice.' }],
+      catalog: repeatableCatalog,
+      callModel: async () => {
+        modelTurn += 1
+        if (modelTurn <= 2) {
+          return {
+            toolCalls: [
+              toolCall(`lookup-${modelTurn}`, CALLABLE_TOOL_NAME, {
+                query: 'Leon'
+              })
+            ]
+          }
+        }
+        return { textContent: 'Both state reads completed.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).toHaveBeenCalledTimes(2)
+    expect(result.answer).toBe('Both state reads completed.')
+  })
+
+  it('refreshes observations after mutations while blocking repeated side effects', async () => {
+    const catalog = createCatalog()
+    const mutationName = 'test__lookup__change'
+    catalog.functionsByToolName.set(CALLABLE_TOOL_NAME, {
+      ...callable,
+      functionConfig: { ...callable.functionConfig, read_only: true }
+    })
+    catalog.functionsByToolName.set(mutationName, {
+      ...callable, qualifiedName: 'test.lookup.change', functionName: 'change'
+    })
+    catalog.tools.push({
+      type: 'function',
+      function: { ...catalog.tools[0]!.function, name: mutationName }
+    })
+    const executeFunction = vi.fn(async (entry: AgentCallableFunction, input: string) => ({
+      execution: {
+        function: entry.qualifiedName, status: 'success',
+        observation: 'Current state.', requestedToolInput: input
+      }
+    }))
+    let turn = 0
+
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Observe, change and verify the state.' }],
+      catalog,
+      callModel: async () => {
+        turn += 1
+        if (turn <= 4) {
+          return { toolCalls: [toolCall(`state-${turn}`,
+            turn % 2 === 0 ? mutationName : CALLABLE_TOOL_NAME, { query: 'Leon' })] }
+        }
+
+        return { textContent: 'The changed state is verified.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction.mock.calls.map(([entry]) => entry.qualifiedName))
+      .toEqual(['test.lookup.run', 'test.lookup.change', 'test.lookup.run'])
+  })
+
+  it('blocks overlapping reads of the same tool artifact', () => {
+    const previousInput = JSON.stringify({
+      outputLogPath: '/tmp/tool-output.log',
+      options: { maxChars: 3_000 }
+    })
+    const candidateInput = JSON.stringify({
+      outputLogPath: '/tmp/tool-output.log',
+      options: { maxChars: 5_000 }
+    })
+
+    expect(
+      findDuplicateToolInputMatch(
+        [
+          {
+            function: 'file_system.file.readToolArtifact',
+            status: 'success',
+            observation: 'Artifact prefix read.',
+            requestedToolInput: previousInput
+          }
+        ],
+        'file_system.file.readToolArtifact',
+        'Read artifact',
+        candidateInput
+      )
+    ).toMatchObject({ stepNumber: 1 })
+  })
+
+  it('allows an identical retry after a failed tool execution', () => {
+    const toolInput = JSON.stringify({ level: 35 })
+
+    expect(
+      findDuplicateToolInputMatch(
+        [
+          {
+            function: 'device_control.display.set_volume',
+            status: 'error',
+            observation: 'Transient failure.',
+            requestedToolInput: toolInput
+          }
+        ],
+        'device_control.display.set_volume',
+        'Set volume',
+        toolInput
+      )
+    ).toBeNull()
+  })
+
+  it('reuses observations across reads but refreshes them after state may change', () => {
+    const input = JSON.stringify({ path: 'source.ts' })
+    const read = {
+      function: 'files.read',
+      status: 'success',
+      observation: 'Current contents.',
+      requestedToolInput: input
+    }
+    const otherRead = { ...read, requestedToolInput: JSON.stringify({ path: 'other.ts' }) }
+    const isReadOnly = (name: string): boolean => name === read.function
+
+    expect(findDuplicateToolInputMatch(
+      [read, otherRead], read.function, '', input, isReadOnly
+    )).toMatchObject({ stepNumber: 1 })
+
+    for (const status of ['success', 'error']) {
+      expect(findDuplicateToolInputMatch(
+        [read, { function: 'files.patch', status, observation: 'May have changed state.' }],
+        read.function, '', input, isReadOnly
+      )).toBeNull()
+    }
+
+    expect(findDuplicateToolInputMatch(
+      [read, { function: 'files.patch', status: 'success', observation: 'Changed.' }, read],
+      read.function, '', input, isReadOnly
+    )).toMatchObject({ stepNumber: 3 })
+  })
+
+  it('refreshes reads that overlapped a mutation regardless of emitted order', () => {
+    const input = JSON.stringify({ path: 'source.ts' })
+
+    expect(findDuplicateToolInputMatch([
+      { function: 'files.patch', status: 'success', observation: 'Changed.', startedAt: 10, completedAt: 30 },
+      { function: 'files.read', status: 'success', observation: 'Old contents.', requestedToolInput: input, startedAt: 15, completedAt: 20 }
+    ], 'files.read', '', input, (name) => name === 'files.read')).toBeNull()
+  })
+
+  it('restores execution and plan state after clarification', async () => {
+    const executeFunction = vi.fn()
+    const priorExecution = {
+      function: callable.qualifiedName,
+      status: 'success' as const,
+      observation: 'Found before clarification.',
+      requestedToolInput: JSON.stringify({ query: 'Leon' })
+    }
+    const initialTrackedSteps = [
+      { label: 'Confirm recipient', status: 'in_progress' as const }
+    ]
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'The recipient is Louis.' }],
+      catalog: createCatalog(),
+      initialExecutionHistory: [priorExecution],
+      initialTrackedSteps,
+      callModel: async (messages) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('resumed-lookup', CALLABLE_TOOL_NAME, {
+                query: 'Leon'
+              })
+            ]
+          }
+        }
+
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: expect.stringContaining('Duplicate call blocked')
+        })
+        return { textContent: 'I continued from the saved state.' }
+      },
+      executeFunction,
+      loadAgentSkill: async () => null
+    })
+
+    expect(executeFunction).not.toHaveBeenCalled()
+    expect(result.executionHistory).toEqual([priorExecution])
+    expect(result.trackedSteps).toEqual(initialTrackedSteps)
+  })
+
+  it('loads toolkit schemas and context progressively', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'video_streaming',
+        toolkitName: 'Video Streaming',
+        toolkitDescription: 'Inspect online video sources.',
+        toolkitProgressiveGuidance: 'Use toolkit-level evidence guidance.',
+        toolId: 'ytdlp',
+        toolName: 'yt-dlp',
+        toolDescription: 'Download video metadata and subtitles.',
+        toolProgressiveGuidance: 'Prefer exact subtitle timestamps.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockReturnValue({
+      downloadSubtitles: {
+        description: 'Download subtitles from a video source.',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: { type: 'string' }
+          },
+          required: ['url'],
+          additionalProperties: false
+        }
+      }
+    })
+
+    const catalog = buildAgentToolCatalog()
+    expect(catalog.tools.map((tool) => tool.function.name)).toContain(
+      AGENT_TOOLKIT_LOADER_NAME
+    )
+    const loader = catalog.tools.find(
+      (tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME
+    )
+    expect(loader?.function.description).not.toContain(
+      'toolkit-level evidence guidance'
+    )
+    expect(loader?.function.description).not.toContain(
+      'exact subtitle timestamps'
+    )
+    expect(loader?.function.description).toContain('downloadSubtitles')
+    expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).toBe('')
+    let modelTurn = 0
+
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Understand this video.' }],
+      catalog,
+      callModel: async (messages, tools) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          return {
+            toolCalls: [
+              toolCall('load-video', AGENT_TOOLKIT_LOADER_NAME, {
+                toolkit_id: 'video_streaming'
+              })
+            ]
+          }
+        }
+
+        expect(tools.map((tool) => tool.function.name)).toContain(
+          'video_streaming__ytdlp__downloadSubtitles'
+        )
+        expect(messages.at(-1)).toMatchObject({
+          role: 'tool',
+          content: expect.stringContaining('Direct-source guidance')
+        })
+        return { textContent: 'The video toolkit is ready.' }
+      },
+      executeFunction: async () => {
+        throw new Error('should not execute')
+      },
+      loadToolkitContext: () => 'Direct-source guidance: inspect subtitles first.',
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('answer')
+    expect(catalog.loadedToolkitIds).toEqual(new Set(['video_streaming']))
+    expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).toContain(
+      'Use toolkit-level evidence guidance.'
+    )
+    expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).toContain(
+      'Prefer exact subtitle timestamps.'
+    )
+  })
+
+  it('loads small tool contracts with their guidance in one discovery round trip', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([{
+      toolkitId: 'test', toolkitName: 'Test', toolkitDescription: 'Source inspection.',
+      toolId: 'source', toolName: 'Source', toolDescription: 'Inspect a source.',
+      toolProgressiveGuidance: 'Use the supplied source identity.'
+    }])
+    coreMocks.getToolFunctions.mockReturnValue({
+      inspect: {
+        description: 'Inspect a source.', progressive_guidance: 'Return verified evidence.',
+        parameters: { type: 'object', properties: {}, additionalProperties: false }
+      }
+    })
+    const catalog = buildAgentToolCatalog()
+    let turn = 0
+
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Inspect the source.' }], catalog,
+      callModel: async (_messages, tools) => {
+        turn += 1
+
+        if (turn === 1) {
+          return { toolCalls: [toolCall('load', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test'
+          })] }
+        }
+
+        expect(tools).toContainEqual(expect.objectContaining({
+          function: expect.objectContaining({
+            name: 'test__source__inspect',
+            description: expect.stringContaining('Return verified evidence.')
+          })
+        }))
+        expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).toContain(
+          'Use the supplied source identity.'
+        )
+
+        return { textContent: 'Capability loaded.' }
+      },
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(turn).toBe(2)
+  })
+
+  it('selectively loads large function contracts and preserves the selection on resume', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue(['first', 'other'].map((toolId) => ({
+      toolkitId: 'test', toolkitName: 'Test', toolkitDescription: 'Test discovery.',
+      toolkitProgressiveGuidance: 'Shared toolkit instructions.', toolId,
+      toolName: toolId, toolDescription: 'Tool routing summary.',
+      toolProgressiveGuidance: `Shared ${toolId} instructions.`
+    })))
+    coreMocks.getToolFunctions.mockReturnValue(Object.fromEntries(['read', 'write', 'inspect'].map((name) => [name, {
+      description: `Summary for ${name}.`,
+      progressive_guidance: `Detailed ${name} instructions. `.repeat(200),
+      parameters: { type: 'object', properties: {}, additionalProperties: false }
+    }])))
+    const catalog = buildAgentToolCatalog()
+    const initialLoader = structuredClone(catalog.tools.find((tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME))
+    expect(initialLoader?.function.description).toContain('first.read')
+    expect(JSON.stringify(initialLoader)).not.toContain('Tool routing summary.')
+    expect(JSON.stringify(catalog.tools)).not.toContain('Detailed')
+    expect(JSON.stringify(catalog.tools)).not.toContain('Summary for read')
+    let turn = 0
+    const loadToolkitContext = vi.fn(() => 'Toolkit context files.')
+    await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Read something.' }], catalog,
+      callModel: async (messages, tools) => {
+        turn += 1
+        if (turn === 1) return { toolCalls: [toolCall('discover', AGENT_TOOLKIT_LOADER_NAME, {
+          toolkit_id: 'test', tool_id: 'first'
+        })] }
+        if (turn === 2) {
+          expect(catalog.functionsByToolName.size).toBe(0)
+          const loader = tools.find((tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME)
+          expect(loader).toEqual(initialLoader)
+          expect(messages.at(-1)?.content).toContain('first: Tool routing summary.')
+          expect(messages.at(-1)?.content).toContain('first.read: Summary for read.')
+          expect(messages.at(-1)?.content).toContain('first.inspect: Summary for inspect.')
+          expect(JSON.stringify(tools)).not.toContain('Summary for read.')
+          expect(JSON.stringify(tools)).not.toContain('Detailed')
+          expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).toContain('Shared first instructions.')
+          expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).not.toContain('Shared other instructions.')
+          const discoveryResume = buildAgentToolCatalog(null, catalog.loadedToolkitIds, true, [], catalog.loadedToolNames)
+          expect(discoveryResume.functionsByToolName.size).toBe(0)
+          expect(buildAgentProgressiveGuidanceSystemPrompt(discoveryResume)).toBe(buildAgentProgressiveGuidanceSystemPrompt(catalog))
+          return { toolCalls: [toolCall('invalid', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test', functions: ['first.read', 'missing.write']
+          })] }
+        }
+        if (turn === 3) {
+          expect(messages.at(-1)?.content).toContain('rejected')
+          expect(messages.at(-1)?.content).toContain('first.read: Summary for read.')
+          expect(messages.at(-1)?.content).toContain('first.inspect: Summary for inspect.')
+          expect(messages.at(-1)?.content).not.toContain('Detailed')
+          expect(catalog.functionsByToolName.size).toBe(0)
+          return { toolCalls: [toolCall('select', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test', functions: ['first.read', 'first.inspect']
+          })] }
+        }
+        expect(catalog.functionsByToolName.size).toBe(2)
+        expect(tools.find((tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME)).toEqual(initialLoader)
+        expect(JSON.stringify(tools)).toContain('Detailed read instructions.')
+        expect(JSON.stringify(tools)).toContain('Detailed inspect instructions.')
+        expect(JSON.stringify(tools)).not.toContain('Detailed write instructions.')
+        expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).not.toContain('Detailed read instructions.')
+        expect(buildAgentProgressiveGuidanceSystemPrompt(catalog)).not.toContain('Shared other instructions.')
+        if (turn === 4) {
+          expect(messages.at(-1)?.content).toContain(
+            'Selected functions: first.read, first.inspect.'
+          )
+          expect(messages.at(-1)?.content).not.toContain('Summary for write.')
+
+          return { toolCalls: [toolCall('reuse', AGENT_TOOLKIT_LOADER_NAME, {
+            toolkit_id: 'test', functions: ['first.read']
+          })] }
+        }
+        expect(tools.filter((tool) => tool.function.name === 'test__first__read')).toHaveLength(1)
+        return { textContent: 'Ready.' }
+      },
+      executeFunction: async () => { throw new Error('Discovery must not execute functions') },
+      loadToolkitContext,
+      loadAgentSkill: async () => null
+    })
+    expect(turn).toBe(5)
+    expect(loadToolkitContext).toHaveBeenCalledTimes(1)
+    const selected = [...catalog.functionsByToolName.values()].map((fn) => fn.qualifiedName)
+    catalog.tools.reverse()
+    const resumed = buildAgentToolCatalog(null, catalog.loadedToolkitIds, true, selected, catalog.loadedToolNames, {
+      toolOrder: catalog.tools.map((tool) => tool.function.name), planTracking: false
+    })
+    expect(resumed.tools).toEqual(catalog.tools)
+    expect([...resumed.functionsByToolName.keys()]).toEqual([...catalog.functionsByToolName.keys()])
+    expect(buildAgentProgressiveGuidanceSystemPrompt(resumed)).toBe(buildAgentProgressiveGuidanceSystemPrompt(catalog))
+    expect(JSON.stringify(resumed.tools)).not.toContain('Detailed write instructions.')
+    const eager = buildAgentToolCatalog(null, [], false)
+    expect(eager.functionsByToolName.size).toBe(6)
+    expect(JSON.stringify(eager.tools)).toContain('Detailed write instructions.')
+    expect(eager.tools.some((tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME)).toBe(false)
+  })
+
+  it('preloads a toolkit when its registry label is an unambiguous match', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      },
+      {
+        toolkitId: 'search_web',
+        toolkitName: 'Search & Web',
+        toolkitDescription: 'Tools to search the web.',
+        toolId: 'hosted',
+        toolName: 'Hosted Search',
+        toolDescription: 'Search current online sources.'
+      }
+    ])
+
+    expect(
+      findHighConfidenceAgentToolSelection(
+        'What is the weather like in Shenzhen?'
+      )
+    ).toEqual({ toolkitId: 'weather' })
+
+    expect(findHighConfidenceAgentToolSelection('Use Open-Meteo for Shenzhen.'))
+      .toEqual({ toolkitId: 'weather', toolIds: ['openmeteo'] })
+  })
+
+  it('keeps model-led discovery when registry metadata is ambiguous', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'file_system',
+        toolkitName: 'File System',
+        toolkitDescription: 'Inspect files on the local system.',
+        toolId: 'reader',
+        toolName: 'Reader',
+        toolDescription: 'Read a file.'
+      },
+      {
+        toolkitId: 'document',
+        toolkitName: 'Document',
+        toolkitDescription: 'Read and create local documents.',
+        toolId: 'document',
+        toolName: 'Document',
+        toolDescription: 'Read or write local files.'
+      }
+    ])
+
+    expect(findHighConfidenceAgentToolSelection('Open a local file.')).toBeNull()
+    expect(findHighConfidenceAgentToolSelection('Tell me a joke.')).toBeNull()
+  })
+
+  it('keeps model-led discovery for translated descriptive wording', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      }
+    ])
+
+    expect(findHighConfidenceAgentToolSelection('深圳今天天气如何？')).toBeNull()
+  })
+
+  it('keeps discovery contracts stable when a toolkit is preloaded', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      },
+      {
+        toolkitId: 'search_web',
+        toolkitName: 'Search & Web',
+        toolkitDescription: 'Tools to search the web.',
+        toolId: 'hosted',
+        toolName: 'Hosted Search',
+        toolDescription: 'Search current online sources.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockReturnValue({
+      run: {
+        description: 'Run the selected tool.',
+        parameters: {
+          type: 'object',
+          properties: {},
+          additionalProperties: false
+        }
+      }
+    })
+
+    const catalog = buildAgentToolCatalog(null, ['weather'])
+    const loader = catalog.tools.find(
+      (tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME
+    )
+
+    expect(catalog.loadedToolkitIds).toEqual(new Set(['weather']))
+    expect(catalog.tools.map((tool) => tool.function.name)).toContain(
+      'weather__openmeteo__run'
+    )
+    expect(loader?.function.parameters).toMatchObject({
+      properties: {
+        toolkit_id: {
+          enum: ['weather', 'search_web']
+        }
+      }
+    })
+    expect(loader?.function.description).toContain('weather: openmeteo.run')
+    expect(loader?.function.description).toContain('search_web: hosted.run')
+    expect(loader).toEqual(buildAgentToolCatalog().tools.find(
+      (tool) => tool.function.name === AGENT_TOOLKIT_LOADER_NAME
+    ))
+  })
+
+  it('preloads only when the toolkit payload fits the routing budget', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      },
+      {
+        toolkitId: 'search_web',
+        toolkitName: 'Search & Web',
+        toolkitDescription: 'Tools to search current online sources.',
+        toolId: 'hosted',
+        toolName: 'Hosted Search',
+        toolDescription: 'Search current online sources.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockReturnValue({
+      run: {
+        description: 'Run the selected tool.',
+        parameters: {
+          type: 'object',
+          properties: {},
+          additionalProperties: false
+        }
+      }
+    })
+
+    const normalCatalog = buildAgentToolCatalog()
+    const preloadedCatalog = buildAgentToolCatalog(null, ['weather'])
+    const cost = evaluateAgentToolkitPreloadCost(
+      normalCatalog,
+      preloadedCatalog,
+      'Toolkit Context: none',
+      (value) => Math.ceil(value.length / 4)
+    )
+
+    expect(cost.shouldPreload).toBe(true)
+    expect(cost.additionalPayloadTokens).toBeLessThanOrEqual(
+      cost.normalRoutingPayloadTokens
+    )
+  })
+
+  it('keeps discovery when a matched toolkit exceeds the routing budget', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'operating_system_control',
+        toolkitName: 'Operating System Control',
+        toolkitDescription: 'Control the local operating system.',
+        toolId: 'shell',
+        toolName: 'Shell',
+        toolDescription: 'Execute local shell commands.'
+      },
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockImplementation((toolkitId: string) => ({
+      run: {
+        description:
+          toolkitId === 'operating_system_control'
+            ? 'Execute with extensive options. '.repeat(1_000)
+            : 'Run the selected tool.',
+        parameters: {
+          type: 'object',
+          properties: {},
+          additionalProperties: false
+        }
+      }
+    }))
+
+    const normalCatalog = buildAgentToolCatalog()
+    const preloadedCatalog = buildAgentToolCatalog(null, [
+      'operating_system_control'
+    ])
+    const cost = evaluateAgentToolkitPreloadCost(
+      normalCatalog,
+      preloadedCatalog,
+      'Toolkit Context: none',
+      (value) => Math.ceil(value.length / 4)
+    )
+
+    expect(cost.shouldPreload).toBe(false)
+    expect(cost.additionalPayloadTokens).toBeGreaterThan(
+      cost.normalRoutingPayloadTokens
+    )
+  })
+
+  it('executes a preloaded toolkit in two model turns', async () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'weather',
+        toolkitName: 'Weather',
+        toolkitDescription: 'Tools for weather lookup and forecasts.',
+        toolId: 'openmeteo',
+        toolName: 'Open-Meteo',
+        toolDescription: 'Fetch current weather conditions.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockReturnValue({
+      getWeather: {
+        description: 'Get current weather conditions for a location.',
+        parameters: {
+          type: 'object',
+          properties: {
+            location: { type: 'string' }
+          },
+          required: ['location'],
+          additionalProperties: false
+        }
+      }
+    })
+
+    const catalog = buildAgentToolCatalog(null, ['weather'])
+    let modelTurn = 0
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Weather in Shenzhen?' }],
+      catalog,
+      callModel: async (_messages, tools) => {
+        modelTurn += 1
+        if (modelTurn === 1) {
+          expect(tools.map((tool) => tool.function.name)).toContain(
+            'weather__openmeteo__getWeather'
+          )
+          expect(tools.map((tool) => tool.function.name)).toContain(
+            AGENT_TOOLKIT_LOADER_NAME
+          )
+          return {
+            toolCalls: [
+              toolCall(
+                'weather-call',
+                'weather__openmeteo__getWeather',
+                {
+                  location: 'Shenzhen',
+                  [AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]: 'Check Shenzhen weather'
+                }
+              )
+            ]
+          }
+        }
+
+        return { textContent: 'It is 29 C in Shenzhen.' }
+      },
+      executeFunction: async (selectedCallable) => ({
+        execution: {
+          function: selectedCallable.qualifiedName,
+          status: 'success',
+          observation: '29 C'
+        }
+      }),
+      loadAgentSkill: async () => null
+    })
+
+    expect(modelTurn).toBe(2)
+    expect(result.answer).toBe('It is 29 C in Shenzhen.')
+  })
+
+  it('loads every available toolkit schema eagerly without a discovery tool', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'device_control',
+        toolkitName: 'Device Control',
+        toolkitDescription: 'Control a connected device.',
+        toolId: 'robot',
+        toolName: 'Robot',
+        toolDescription: 'Control robot positioning.'
+      }
+    ])
+    const parameters = {
+      type: 'object',
+      properties: {},
+      additionalProperties: false
+    }
+    coreMocks.getToolFunctions.mockReturnValue({
+      home: {
+        description: 'Return the robot to its home position.',
+        parameters
+      }
+    })
+
+    const catalog = buildAgentToolCatalog(null, [], false)
+    const toolNames = catalog.tools.map((tool) => tool.function.name)
+
+    expect(toolNames).not.toContain(AGENT_TOOLKIT_LOADER_NAME)
+    expect(toolNames).toContain('device_control__robot__home')
+    expect(catalog.loadedToolkitIds).toEqual(new Set(['device_control']))
+
+    const homeTool = catalog.tools.find(
+      (tool) => tool.function.name === 'device_control__robot__home'
+    )
+    expect(homeTool?.function.parameters).toMatchObject({
+      properties: {
+        [AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]: {
+          type: 'string'
+        }
+      },
+      required: [AGENT_TOOL_CALL_TITLE_ARGUMENT_NAME]
+    })
+    expect(parameters).toEqual({
+      type: 'object',
+      properties: {},
+      additionalProperties: false
+    })
+  })
+
+  it('loads guidance only for the explicitly forced tool', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'computer_use',
+        toolkitName: 'Computer Use',
+        toolkitDescription: 'Operate graphical interfaces.',
+        toolkitProgressiveGuidance: 'Shared computer-use guidance.',
+        toolId: 'cua',
+        toolName: 'Cua',
+        toolDescription: 'Operate local applications.',
+        toolProgressiveGuidance: 'Cua driver guidance.'
+      },
+      {
+        toolkitId: 'computer_use',
+        toolkitName: 'Computer Use',
+        toolkitDescription: 'Operate graphical interfaces.',
+        toolkitProgressiveGuidance: 'Shared computer-use guidance.',
+        toolId: 'remote',
+        toolName: 'Remote Desktop',
+        toolDescription: 'Operate a remote desktop.',
+        toolProgressiveGuidance: 'Remote driver guidance.'
+      }
+    ])
+    coreMocks.resolveToolById.mockReturnValue({
+      toolkitId: 'computer_use',
+      toolId: 'cua'
+    })
+    coreMocks.getToolFunctions.mockReturnValue({
+      click: {
+        description: 'Click one target.',
+        parameters: {
+          type: 'object',
+          properties: {},
+          additionalProperties: false
+        }
+      }
+    })
+
+    const catalog = buildAgentToolCatalog('cua')
+    const guidance = buildAgentProgressiveGuidanceSystemPrompt(catalog)
+
+    expect(guidance).toContain('Shared computer-use guidance.')
+    expect(guidance).toContain('Cua driver guidance.')
+    expect(guidance).not.toContain('Remote driver guidance.')
+  })
+
+  it('bounds large observations and prunes inactive schemas near the context limit', () => {
+    const largeObservation = buildBoundedToolObservation({
+      status: 'success',
+      message: 'Subtitles loaded.',
+      output_log_path: '/tmp/tool-output.log',
+      execution: { id: 'retained-subtitles', state: 'completed' },
+      data: { output: 'subtitle '.repeat(2_000) }
+    }, 6_000)
+    expect(largeObservation.length).toBeLessThanOrEqual(6_000)
+    expect(largeObservation).toContain('/tmp/tool-output.log')
+    expect(JSON.parse(largeObservation)).toMatchObject({
+      execution: { id: 'retained-subtitles', state: 'completed' },
+      result_note: expect.stringContaining('system_utilities.tool_executions.read')
+    })
+
+    const oldToolkitTool = {
+      type: 'function' as const,
+      function: {
+        name: 'video__download__run',
+        description: 'Download a video.',
+        parameters: { type: 'object' }
+      }
+    }
+    const recentToolkitTool = {
+      type: 'function' as const,
+      function: {
+        name: 'filesystem__read__run',
+        description: 'Read a file.',
+        parameters: { type: 'object' }
+      }
+    }
+    const loaderTool = {
+      type: 'function' as const,
+      function: {
+        name: AGENT_TOOLKIT_LOADER_NAME,
+        description: 'Load a toolkit.',
+        parameters: { type: 'object' }
+      }
+    }
+    const context = prepareAgentModelContext({
+      transcript: [
+        { role: 'user', content: 'Inspect the subtitles.' },
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            toolCall('read-1', recentToolkitTool.function.name, {
+              path: '/tmp/subtitles.srt'
+            })
+          ]
+        },
+        {
+          role: 'tool',
+          toolCallId: 'read-1',
+          toolName: recentToolkitTool.function.name,
+          content: largeObservation
+        }
+      ],
+      systemPrompt: 'Use tools.',
+      tools: [loaderTool, oldToolkitTool, recentToolkitTool],
+      compactionTriggerTokens: 1,
+      forceCompaction: true
+    })
+
+    expect(context.wasCompacted).toBe(true)
+    expect(context.tools).toEqual([loaderTool, recentToolkitTool])
+    expect(context.transcript.at(-1)).toMatchObject({
+      role: 'tool', content: largeObservation
+    })
+    expect(context.transcript.at(-1)?.content).toContain('/tmp/tool-output.log')
+  })
+
+  it('restores loaded toolkit schemas after clarification', () => {
+    coreMocks.getFlattenedTools.mockReturnValue([
+      {
+        toolkitId: 'video_streaming',
+        toolkitName: 'Video Streaming',
+        toolkitDescription: 'Inspect online video sources.',
+        toolId: 'ytdlp',
+        toolName: 'yt-dlp',
+        toolDescription: 'Download video metadata and subtitles.'
+      }
+    ])
+    coreMocks.getToolFunctions.mockReturnValue({
+      downloadSubtitles: {
+        description: 'Download subtitles from a video source.',
+        parameters: {
+          type: 'object',
+          properties: { url: { type: 'string' } },
+          required: ['url'],
+          additionalProperties: false
+        }
+      }
+    })
+
+    const catalog = buildAgentToolCatalog(null, ['video_streaming'])
+
+    expect(catalog.loadedToolkitIds).toEqual(new Set(['video_streaming']))
+    expect(catalog.tools.map((tool) => tool.function.name)).toContain(
+      'video_streaming__ytdlp__downloadSubtitles'
+    )
+  })
+
+  it('persists the task evidence and catalog needed for resumption', () => {
+    const state = createAgentLoopContinuationState({
+      originalInput: 'Send the message.',
+      clarificationQuestion: 'Which recipient?',
+      planWidgetId: 'plan-1',
+      trackedSteps: [{ label: 'Send message', status: 'in_progress' }],
+      executionHistory: [
+        {
+          function: callable.qualifiedName,
+          status: 'success',
+          observation: 'Recipient lookup complete.'
+        }
+      ],
+      loadedToolkitIds: ['communication'],
+      loadedFunctionNames: ['communication.mail.send'],
+      loadedToolNames: ['communication.mail'],
+      auroraMode: AuroraMode.Input,
+      transcript: [
+        { role: 'assistant', content: 'Recipient lookup complete.' }
+      ],
+      activeSkillId: null
+    })
+
+    expect(isAgentLoopContinuationStateValid(state)).toBe(true)
+    expect(state.transcript).not.toBe(undefined)
+    expect(state.executionHistory).toHaveLength(1)
+    expect(state.loadedToolkitIds).toEqual(['communication'])
+    expect(state.loadedFunctionNames).toEqual(['communication.mail.send'])
+    expect(state.loadedToolNames).toEqual(['communication.mail'])
+    expect(state.auroraMode).toBe(AuroraMode.Input)
+    expect(isAgentLoopContinuationStateValid({ ...state, auroraMode: 'unknown' })).toBe(false)
+    expect(isAgentLoopContinuationStateValid({ ...state, loadedFunctionNames: undefined })).toBe(true)
+    expect(state.transcript).toHaveLength(1)
+    expect(state.transcript[0]?.content).toContain(
+      'Recipient lookup complete.'
+    )
+    expect(state.transcript[0]?.content).not.toContain('Which recipient?')
+  })
+})
+
+
+describe('conversation protocol history', () => {
+  let directory: string
+  let manager: AgentHistoryManager
+  let store: ContextStateStore<AgentConversationState | null>
+  const owner: MessageLog = {
+    who: 'owner',
+    message: 'Inspect the project.',
+    sentAt: 1,
+    isAddedToHistory: true
+  }
+  const answer: MessageLog = {
+    who: 'leon',
+    message: 'Inspection verified.',
+    sentAt: 2,
+    isAddedToHistory: true
+  }
+  const transcript: AgentToolTranscriptMessage[] = [
+    { role: 'user', content: '<user_request>Inspect the project.</user_request>' },
+    {
+      role: 'assistant',
+      content: '',
+      toolCalls: [toolCall('inspect', CALLABLE_TOOL_NAME, { query: 'project' })]
+    },
+    {
+      role: 'tool',
+      toolCallId: 'inspect',
+      toolName: CALLABLE_TOOL_NAME,
+      content: 'Verified source evidence.'
+    },
+    { role: 'assistant', content: 'Inspection verified.' }
+  ]
+  const snapshot = {
+    transcript,
+    loadedToolkitIds: ['test'],
+    loadedToolNames: ['test.lookup'],
+    loadedFunctionNames: ['test.lookup.run'],
+    toolOrder: [CALLABLE_TOOL_NAME],
+    planTracking: true,
+    auroraMode: AuroraMode.Input
+  }
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'leon-conversation-history-'))
+    const sessionState = new AgentSessionState()
+    store = new ContextStateStore<AgentConversationState | null>(
+      'conversation.json', null, directory
+    )
+    vi.spyOn(sessionState, 'getConversationStore').mockReturnValue(store)
+    vi.spyOn(sessionState, 'getHistoryCompactionStore').mockReturnValue(
+      new ContextStateStore('history.json', {
+        version: 1,
+        local: createEmptyHistoryCompactionProviderState(),
+        remote: createEmptyHistoryCompactionProviderState()
+      }, directory)
+    )
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    manager = new AgentHistoryManager('Test history', sessionState)
+    coreMocks.loadConversationLogs.mockResolvedValue([owner])
+  })
+
+  afterEach(() => {
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  it.each(['completed', 'invalid-output', 'persistence-error'])(
+    'publishes independently timed history maintenance through its %s outcome',
+    async (outcome) => {
+      coreMocks.loadConversationLogs.mockResolvedValue(Array.from({ length: AGENT_REMOTE_PROVIDER_HISTORY_LOGS }, (_, index) => ({
+        ...owner, message: `Historical message ${index}`, sentAt: index + 1
+      })))
+      const completion = Promise.withResolvers<{ output: string }>()
+      coreMocks.prompt.mockReset().mockReturnValueOnce(completion.promise).mockResolvedValue({ output: '' })
+      const task = await manager.prepareHistoryCompactionAfterAnswer()
+      expect(task).not.toBeNull()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+      if (outcome === 'persistence-error') {
+        vi.spyOn(ContextStateStore.prototype, 'save').mockImplementationOnce(() => {
+          throw new Error('Storage unavailable')
+        })
+      }
+      const pending = task!()
+      const started = coreMocks.emitAnswerToChatClients.mock.calls.at(-1)![0]
+      expect(started).toMatchObject({
+        widget: 'PlanWidget', sentAt: 1_000, fallbackText: 'Compacting history...',
+        activity: { goal: TurnPhase.Compaction, outcome: 'started', startedAt: 1_000, durationMs: 0 }
+      })
+      expect(started.id).toBe(started.replaceMessageId)
+      clock.mockReturnValue(9_679)
+      completion.resolve({ output: outcome === 'invalid-output' ? '' : 'The conversation covers project inspection.' })
+      if (outcome === 'persistence-error') {
+        await expect(pending).rejects.toThrow('Storage unavailable')
+      } else if (outcome === 'invalid-output') {
+        await expect(pending).resolves.toMatchObject({ outcome: 'failed' })
+      } else {
+        await pending
+        expect(JSON.parse(fs.readFileSync(path.join(directory, 'history.json'), 'utf8')).remote.summary)
+          .toContain('project inspection')
+      }
+      expect(coreMocks.emitAnswerToChatClients).toHaveBeenLastCalledWith(expect.objectContaining({
+        id: started.id, replaceMessageId: started.id, sentAt: 1_000,
+        fallbackText: outcome === 'completed' ? 'Compacted history' : 'History compaction failed',
+        activity: expect.objectContaining({
+          id: started.id, startedAt: 1_000, durationMs: 8_679,
+          outcome: outcome === 'completed' ? 'completed' : 'failed'
+        })
+      }))
+    }
+  )
+
+  it('reuses completed tool exchanges and catalog order while appending unseen chat', async () => {
+    await manager.saveConversationState(snapshot, answer.message)
+    coreMocks.loadConversationLogs.mockResolvedValue([
+      owner,
+      answer,
+      { who: 'owner', message: 'Use CSV.', sentAt: 3, isAddedToHistory: true },
+      { who: 'owner', message: 'Continue.', sentAt: 4, isAddedToHistory: true }
+    ])
+    const restored = (await manager.loadPreparedHistory('Continue.')).conversationState
+
+    expect(restored?.transcript.slice(0, transcript.length)).toEqual(transcript)
+    expect(restored?.transcript.at(-1)).toEqual({ role: 'user', content: 'Use CSV.' })
+    expect(restored?.toolOrder).toEqual(snapshot.toolOrder)
+    expect(restored?.loadedFunctionNames).toEqual(snapshot.loadedFunctionNames)
+    expect(restored?.planTracking).toBe(true)
+    expect(restored?.auroraMode).toBe(AuroraMode.Input)
+    expect(restored).not.toHaveProperty('trackedSteps')
+    expect(restored).not.toHaveProperty('executionHistory')
+    expect(new AgentSessionState().getConversationStore()).toBeNull()
+  })
+
+  it('invalidates cached protocol history when visible messages are edited or removed', async () => {
+    const changedHistories = [
+      [{ ...owner, message: 'Inspect another project.' }, answer],
+      [answer]
+    ]
+
+    for (const history of changedHistories) {
+      coreMocks.loadConversationLogs.mockResolvedValue([owner])
+      await manager.saveConversationState(snapshot, answer.message)
+      coreMocks.loadConversationLogs.mockResolvedValue(history)
+
+      expect((await manager.loadPreparedHistory()).conversationState).toBeNull()
+      expect(store.load()).toBeNull()
+    }
+  })
+})
+
+describe('agent automatic compaction', () => {
+  beforeEach(() => {
+    coreMocks.prompt.mockReset()
+  })
+
+  afterEach(() => {
+    coreMocks.prompt.mockReset()
+  })
+
+  it.each([
+    {
+      exchanges: 13, resultCharacters: 30_000,
+      lastResultCharacters: 30_000, summaryAvailable: false
+    },
+    {
+      exchanges: 8, resultCharacters: 100_000,
+      lastResultCharacters: 100_000, summaryAvailable: false
+    },
+    {
+      exchanges: 13, resultCharacters: 30_000,
+      lastResultCharacters: 30_000, summaryAvailable: true
+    },
+    {
+      exchanges: 1, resultCharacters: 300_000,
+      lastResultCharacters: 300_000, summaryAvailable: false
+    },
+    {
+      exchanges: 5, resultCharacters: 100,
+      lastResultCharacters: 300_000, summaryAvailable: false
+    }
+  ])('fits large tool results when summaries cannot reduce them ($exchanges exchanges, summary available: $summaryAvailable)', async ({ exchanges, resultCharacters, lastResultCharacters, summaryAvailable }) => {
+    const recoveryTarget = resolveAgentContextRecoveryTriggerTokens(LLMProviders.OpenAI)
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol'
+    })
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Report the verified receipt without saving it again.' }
+    ]
+    for (let index = 0; index < exchanges; index += 1) {
+      transcript.push(
+        { role: 'assistant', content: '', toolCalls: [toolCall(`source-${index}`, CALLABLE_TOOL_NAME, { query: `source-${index}` })] },
+        { role: 'tool', toolCallId: `source-${index}`, toolName: CALLABLE_TOOL_NAME,
+          content: `Source ${index}: ${'x'.repeat(index === exchanges - 1 ? lastResultCharacters : resultCharacters)} Receipt: release-42.` }
+      )
+    }
+    const duty = new ReActLLMDuty({ input: 'Report the verified receipt.' })
+    Object.assign(duty, {
+      automaticCompactionFailed: true, continuationSummaryFailed: !summaryAvailable,
+      rejectedContextBudgetTokens: recoveryTarget, writeAgentPromptLog: vi.fn()
+    })
+    coreMocks.prompt.mockImplementation(async (history, params) => ({
+      output: params.usagePurpose === InferencePurpose.ContextCompaction
+        ? String(history)
+        : 'The verified receipt is release-42.'
+    }))
+    const before = structuredClone(transcript)
+    const result = await duty['callAgentModel'](transcript, 'Follow the request.', [], {
+      isRecoveryAttempt: false, isContextRecoveryAttempt: true
+    }, {
+      originalInput: 'Report the verified receipt without saving it again.',
+      trackedSteps: [{ label: 'Save receipt', status: 'completed', details: 'Verified release-42.' }],
+      executionHistory: [{ function: 'receipt.save', status: 'success', observation: JSON.stringify({
+        status: 'success', message: 'Verified release-42.', output_log_path: '/tmp/receipt.log'
+      }) }],
+      loadedToolkitIds: [], activeSkillId: null
+    })
+
+    expect(result?.textContent).toContain('release-42')
+    expect(coreMocks.prompt).toHaveBeenCalledTimes(summaryAvailable ? 2 : 1)
+    const request = coreMocks.prompt.mock.calls.at(-1)![0] as AgentToolTranscriptMessage[]
+    expect(JSON.stringify(request).length).toBeLessThan(
+      recoveryTarget * CHARS_PER_TOKEN
+    )
+    if (lastResultCharacters < recoveryTarget * CHARS_PER_TOKEN) {
+      expect(request.at(-1)).toEqual(before.at(-1))
+    }
+    expect(JSON.stringify(request)).toContain('/tmp/receipt.log')
+    expect(JSON.stringify(request)).toContain('Save receipt')
+    expect(request[0]?.content).toBe(before[0]?.content)
+  })
+
+  it('recovers a short stalled request with its instructions and checkpoint intact', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol'
+    })
+    const duty = new ReActLLMDuty({ input: 'Report the verified receipt.' })
+    Object.assign(duty, {
+      lastDispatchedInputTokens: 100, continuationSummaryFailed: true, writeAgentPromptLog: vi.fn()
+    })
+    coreMocks.prompt.mockResolvedValueOnce({ output: 'Verified release-42.' })
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Report the verified receipt.' }
+    ]
+    await expect(duty['callAgentModel'](transcript, 'Follow the request.', [], {
+      isRecoveryAttempt: true, isContextRecoveryAttempt: true, isStallRecoveryAttempt: true
+    }, {
+      originalInput: 'Report the verified receipt.',
+      trackedSteps: [{ label: 'Read receipt', status: 'completed', details: 'Verified release-42.' }],
+      executionHistory: [], loadedToolkitIds: [], activeSkillId: null
+    })).resolves.toMatchObject({ textContent: 'Verified release-42.' })
+
+    expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    const [history, params] = coreMocks.prompt.mock.calls[0]!
+    expect(JSON.stringify(history)).toContain('Verified release-42.')
+    expect(params).toMatchObject({
+      responseTransport: 'http', systemPrompt: 'Follow the request.',
+      estimatedInputTokens: expect.any(Number),
+      portableCompactionThresholdTokens: expect.any(Number)
+    })
+  })
+
+  it('stops irreducible context without repeating the same preparation or losing its evidence', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI, model: 'uncatalogued-model'
+    })
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: `Required evidence: ${'x'.repeat(500_000)}` }
+    ]
+    const duty = new ReActLLMDuty({ input: 'Analyze the supplied evidence.' })
+    Object.assign(duty, {
+      automaticCompactionFailed: true, continuationSummaryFailed: true, writeAgentPromptLog: vi.fn()
+    })
+    const before = structuredClone(transcript)
+    await expect(duty['callAgentModel'](transcript, 'Follow the request.', [], {
+      isRecoveryAttempt: false
+    })).rejects.toMatchObject({
+      failureKind: CompletionFailureKind.Context, canRetryWithCompaction: false
+    })
+
+    expect(coreMocks.prompt).not.toHaveBeenCalled()
+    expect(transcript).toEqual(before)
+  })
+
+  it('retains the proposed answer, review instructions and capability schemas through context reduction', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.LlamaCPP, model: 'local.gguf'
+    })
+    coreMocks.getAgentNativeContextWindowTokens.mockResolvedValueOnce(16_384)
+    const answer = 'The verified receipt is release-42.'
+    const review = JSON.stringify({ completion_review: true, review_instructions: 'Verify the exact receipt against the tool evidence.' })
+    const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Report the verified receipt.' }]
+    for (let index = 0; index < 8; index += 1) {
+      transcript.push(
+        { role: 'assistant', content: '', toolCalls: [toolCall(`receipt-${index}`, CALLABLE_TOOL_NAME, { query: 'receipt' })] },
+        { role: 'tool', toolCallId: `receipt-${index}`, toolName: CALLABLE_TOOL_NAME, content: 'Verified details. '.repeat(2_000) }
+      )
+    }
+    transcript.push({ role: 'assistant', content: answer }, { role: 'user', content: review })
+    const before = JSON.stringify(transcript).length
+    const tools = createCatalog().tools
+    coreMocks.prompt.mockImplementation(async (_history, params) => ({
+      output: params.usagePurpose === InferencePurpose.ContextCompaction
+        ? 'The receipt was verified as release-42.'
+        : JSON.stringify({ status: 'complete', reason: 'The receipt matches.' })
+    }))
+    const duty = new ReActLLMDuty({ input: 'Report the verified receipt.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    await duty['callAgentModel'](transcript, 'Follow the review instructions.', tools, {
+      isRecoveryAttempt: false, isCompletionReview: true,
+      isCompletionReviewRetry: true, isContextRecoveryAttempt: true
+    }, {
+      originalInput: 'Report the verified receipt.', trackedSteps: [],
+      executionHistory: [{ function: callable.qualifiedName, status: 'success', observation: JSON.stringify({
+        message: answer, output_log_path: '/tmp/receipt.log'
+      }) }], loadedToolkitIds: [], activeSkillId: null
+    })
+
+    const [messages, params] = coreMocks.prompt.mock.calls.at(-1)!
+    expect(JSON.stringify(messages).length).toBeLessThan(before)
+    expect(messages).toContainEqual({ role: 'assistant', content: answer })
+    expect(messages).toContainEqual({ role: 'user', content: review })
+    expect(messages.at(-1)).toEqual({ role: 'user', content: review })
+    expect(JSON.stringify(messages)).toContain('/tmp/receipt.log')
+    expect(params.tools).toEqual(tools)
+    expect(params.toolChoice).toBe('none')
+    expect(params.data).toMatchObject({ type: 'object', required: expect.arrayContaining(['reason', 'status']) })
+  })
+
+  it('keeps clock and mood changes outside reusable duty rules', () => {
+    const persona = Object.assign(Object.create(Persona.prototype), {
+      contextInfo: 'Clock one', whoYouAre: 'Owner facts', whatYouDo: 'Profile facts',
+      personalityRules: 'Style rules', _mood: { description: 'Calm' }
+    }) as Persona
+    const options = {
+      cacheFriendly: true, includeRuntimeContext: false, includeMood: true
+    }
+    const rules = persona.getCompactDutySystemPrompt('Complete the request.', options)
+    const context = persona.getDutyRuntimeContext({ includeMood: true })
+    Object.assign(persona, { contextInfo: 'Clock two', _mood: { description: 'Curious' } })
+
+    expect(persona.getCompactDutySystemPrompt('Complete the request.', options)).toBe(rules)
+    expect(rules).not.toContain('Clock one')
+    expect(rules).not.toContain('Calm')
+    expect(context).toContain('Clock one')
+    expect(persona.getDutyRuntimeContext({ includeMood: true })).toContain('Clock two')
+    expect(persona.getDutyRuntimeContext({ includeMood: true })).toContain('Curious')
+  })
+
+  it('appends only changed runtime state while preserving the complete reusable history', () => {
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Review the sources.' }
+    ]
+    const state = { guidance: { first: 'Inspect authoritative sources.' }, plan: ['Inspect'], elapsedMs: 0 }
+    appendAgentRuntimeContext(transcript, state)
+    const prefix = structuredClone(transcript)
+    appendAgentRuntimeContext(transcript, state)
+    expect(transcript).toEqual(prefix)
+
+    appendAgentRuntimeContext(transcript, { ...state, plan: ['Verify'], elapsedMs: 100 })
+    expect(transcript.slice(0, prefix.length)).toEqual(prefix)
+    expect(transcript.at(-1)).toMatchObject({
+      runtimeContext: { plan: ['Verify'], elapsedMs: 100 }
+    })
+    expect(transcript.at(-1)?.content).not.toContain(state.guidance.first)
+
+    appendAgentRuntimeContext(transcript, {
+      ...state, guidance: { ...state.guidance, second: 'Verify the requested output.' }
+    })
+    expect(transcript.at(-1)).toMatchObject({
+      runtimeContext: { guidance: { second: 'Verify the requested output.' } }
+    })
+    expect(transcript.at(-1)?.content).not.toContain(state.guidance.first)
+    const updated = structuredClone(transcript)
+    appendAgentRuntimeContext(transcript, {
+      ...state, guidance: { ...state.guidance, second: 'Verify the requested output.' }
+    })
+    expect(transcript).toEqual(updated)
+
+    const compacted: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Retained summary.' }]
+    appendAgentRuntimeContext(compacted, state)
+    expect(compacted.at(-1)).toMatchObject({ runtimeContext: state })
+  })
+
+  it('deduplicates turn grounding and revokes temporary state without rewriting the cached prefix', async () => {
+    const duty = Object.create(ReActLLMDuty.prototype) as {
+      buildAgentGrounding(caller: Record<string, unknown>): Promise<Record<string, unknown>>
+    }
+    const caller = {
+      getContextManifest: (): string => 'OWNER.md: Owner facts.',
+      getSelfModelSnapshot: (): string => 'Preserve verified outcomes.',
+      agentSkillCatalog: 'coding: Investigate and verify repository changes.',
+      getPreviousToolArtifacts: async (): Promise<string> => 'Prior evidence.json'
+    }
+    const persona = Object.create(Persona.prototype) as Persona
+    Object.assign(persona, {
+      whoYouAre: 'Leon identity', whatYouDo: 'Help the owner', contextInfo: 'Clock one',
+      _mood: { description: 'Curious' }
+    })
+    const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Bonjour.' }]
+    const initial = {
+      ...await duty.buildAgentGrounding(caller),
+      persona: persona.getDutyRuntimeContextFields({ includeMood: true }),
+      temporary_context: [{ id: 'current', content: 'Je séjourne à Lyon.' }],
+      temporary_context_has_more: true
+    }
+    appendAgentRuntimeContext(transcript, initial)
+    const prefix = structuredClone(transcript)
+    transcript.push({ role: 'user', content: '天气怎么样？' })
+    Object.assign(persona, { contextInfo: 'Clock two' })
+    appendAgentRuntimeContext(transcript, {
+      ...await duty.buildAgentGrounding(caller),
+      persona: persona.getDutyRuntimeContextFields({ includeMood: true }),
+      temporary_context: [], temporary_context_has_more: false
+    })
+    expect(transcript.slice(0, prefix.length)).toEqual(prefix)
+    expect(transcript.at(-1)?.runtimeContext).toEqual({
+      persona: { clock: 'Clock two' }, temporary_context: [], temporary_context_has_more: false
+    })
+    expect(transcript.at(-1)?.content).not.toContain('Owner facts')
+    const compacted: AgentToolTranscriptMessage[] = []
+    appendAgentRuntimeContext(compacted, {
+      ...await duty.buildAgentGrounding(caller), temporary_context: [], temporary_context_has_more: false
+    })
+    expect(compacted.at(-1)?.content).toContain('Owner facts')
+    expect(compacted.at(-1)?.runtimeContext?.['temporary_context']).toEqual([])
+    expect(compacted.at(-1)?.runtimeContext?.['temporary_context_has_more']).toBe(false)
+  })
+
+  it.each([false, true])('preserves completed writes through provider overload (recovers=%s)', async (recovers) => {
+    vi.useFakeTimers()
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'leon-recovery-'))
+    const outputPath = path.join(directory, 'audit.csv')
+    const catalog = createCatalog()
+    let failures = 0
+    const runChatCompletion = vi.fn(async (messages: AgentToolTranscriptMessage[]) => {
+      const hasWritten = messages.some((message) => message.role === 'tool')
+
+      if (hasWritten && (!recovers || failures === 0)) {
+        failures += 1
+        throw Object.assign(new Error('Provider is overloaded'), { statusCode: 503 })
+      }
+
+      return { data: {
+        choices: [{ message: hasWritten
+          ? { content: 'One audit row was saved.' }
+          : { content: '', tool_calls: [toolCall('write-audit', CALLABLE_TOOL_NAME, { query: outputPath })] },
+        finish_reason: hasWritten ? 'stop' : 'tool_calls' }],
+        usage: { prompt_tokens: 100, completion_tokens: 10 }
+      } }
+    })
+    coreMocks.prompt.mockImplementation((history, params) => runCompletionAttempt(
+      { modelName: 'test-model', runChatCompletion }, LLMProviders.OpenAI, history,
+      { ...params, data: null, remoteProviderErrorRetries: params.remoteProviderErrorRetries ?? 1 } as PreparedCompletionParams,
+      'overload-test', (retryParams) => coreMocks.prompt(history, retryParams),
+      () => coreMocks.consumeLastProviderErrorMessage.mockReturnValue('Provider is overloaded')
+    ))
+    const duty = new ReActLLMDuty({ input: 'Append one audit row and report the count.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const executeFunction = vi.fn(async () => {
+      fs.appendFileSync(outputPath, 'probe-001,ready\n')
+
+      return { execution: {
+        function: callable.qualifiedName,
+        status: 'success',
+        observation: 'One matching audit row exists.',
+        requestedToolInput: JSON.stringify({ query: outputPath })
+      } }
+    })
+
+    try {
+      const pending = runAgentLoop({
+        transcript: [{ role: 'user', content: 'Append one audit row and report the count.' }],
+        catalog,
+        callModel: (messages, tools, options, checkpoint) => duty['callAgentModel'](
+          messages, 'Complete the authorized task.', tools, options, checkpoint
+        ),
+        executeFunction,
+        loadAgentSkill: async () => null
+      })
+      await vi.advanceTimersByTimeAsync(4_999)
+      expect(runChatCompletion).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1)
+      const result = await pending
+
+      expect(fs.readFileSync(outputPath, 'utf8')).toBe('probe-001,ready\n')
+      expect(executeFunction).toHaveBeenCalledOnce()
+      expect(runChatCompletion).toHaveBeenCalledTimes(3)
+      expect(result.executionHistory).toHaveLength(1)
+      expect(result.transcript.some((message) => message.role === 'tool')).toBe(true)
+      expect(result.intent).toBe(recovers ? 'answer' : 'error')
+      expect(result.answer).toContain(recovers ? 'One audit row was saved.' : 'temporarily unavailable')
+      expect(result.answer).not.toContain('task context')
+      expect(result.answer).not.toContain('May I continue')
+      expect(duty['automaticCompactionFailed']).toBe(false)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps structured image findings private and disables opaque compaction while inspections are queued', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({ provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol' })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({ reasoning: 'high', speed: 'auto' })
+    const output = { observations: [{ source_id: 'photo', findings: 'A red bicycle.' }] }
+    coreMocks.prompt.mockImplementationOnce(async (_messages, params: CompletionParams) => {
+      expect(params.toolChoice).toBe('none')
+      expect(params.reasoningEffort).toBe('low')
+      expect(params.usagePurpose).toBe(InferencePurpose.ImageInspection)
+      expect(params.disableContextCompaction).toBe(true)
+      expect(params.data).toHaveProperty('properties.observations')
+      expect(params.onToolCall).toBeUndefined()
+      params.onToken?.(JSON.stringify(output))
+      params.onReasoningToken?.('Private visual inspection.')
+      return { output }
+    })
+    const duty = new ReActLLMDuty({ input: 'Compare the collection.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const push = vi.spyOn(duty['answerStream'], 'push')
+
+    const result = await duty['callAgentModel']([], 'Inspect the supplied previews.', [], {
+      isRecoveryAttempt: false, isImageInspection: true, hasPendingImages: true
+    })
+
+    expect(JSON.parse(result!.textContent!)).toEqual(output)
+    expect(push).not.toHaveBeenCalled()
+    expect(duty['reviewCount']).toBe(0)
+  })
+
+  it('withholds queued previews from finalization without deleting resumable evidence', async () => {
+    const transcript: AgentToolTranscriptMessage[] = [{
+      role: 'user', content: 'Inspect the collection.',
+      files: [{ dataBase64: 'uninspected-image', mediaType: 'image/png', inspectionPending: true }]
+    }]
+    coreMocks.prompt.mockImplementationOnce(async (messages, params: CompletionParams) => {
+      expect(messages.every((message: AgentToolTranscriptMessage) =>
+        message.role === 'assistant' || !message.files?.length)).toBe(true)
+      expect(params.disableContextCompaction).toBe(true)
+      return { output: 'Inspection remains incomplete.' }
+    })
+    const duty = new ReActLLMDuty({ input: 'Report current progress.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    await duty['callAgentModel'](transcript, 'Report the incomplete work.', [], {
+      isRecoveryAttempt: false, isFinalizationAttempt: true
+    })
+
+    expect(transcript[0]).toMatchObject({ files: [expect.objectContaining({
+      dataBase64: 'uninspected-image', inspectionPending: true
+    })] })
+  })
+
+  it('lets OpenAI decide when to compact and passes returned context to the loop', async () => {
+    const source: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Evidence '.repeat(60_000) }]
+    const context = {
+      provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol', binding: 'connection',
+      output: [{ type: 'compaction', id: 'cmp', encrypted_content: 'opaque' }],
+      estimatedTokens: 500, sourceTranscript: source
+    }
+    coreMocks.prompt.mockResolvedValueOnce({ output: 'Done.', compactionContext: context, usedInputTokens: 100_000, usedOutputTokens: 400 })
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({ provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol' })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({ reasoning: 'on', speed: 'auto' })
+    const duty = new ReActLLMDuty({ input: 'Continue the task.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    const result = await duty['callAgentModel'](source, 'Follow the request.', [], { isRecoveryAttempt: false })
+
+    expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    expect(coreMocks.prompt.mock.calls[0]![0]).toEqual(source)
+    expect(result?.compactionContext).toEqual(context)
+    expect(duty['totalInputTokens']).toBe(100_000)
+    expect(duty['totalOutputTokens']).toBe(400)
+    expect(duty['safeJSONStringify'](context)).not.toContain('Evidence ')
+    expect(duty['safeJSONStringify'](context)).not.toContain('opaque')
+  })
+
+  it('recovers from source evidence and disables automatic compaction after provider rejection', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({ provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol' })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({ reasoning: 'on', speed: 'auto' })
+    const transcript: AgentToolTranscriptMessage[] = [
+      {
+        role: 'assistant', content: '', compactionContext: {
+          provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol', binding: 'active-connection',
+          output: [{ type: 'compaction', id: 'large-window', encrypted_content: 'opaque-window' }],
+          estimatedTokens: 100,
+          sourceTranscript: [
+            { role: 'user', content: 'Keep exact evidence.' },
+            { role: 'assistant', content: 'Inspection completed.', reasoningItems: [
+              { provider: LLMProviders.OpenAI, id: 'reasoning', text: '', encryptedContent: 'signed-reasoning' }
+            ] }
+          ]
+        }
+      },
+      { role: 'user', content: 'Exclude the green-shirt reference.' }
+    ]
+    coreMocks.prompt.mockImplementationOnce(async (_history, params) => {
+      params.onAttempt?.({ failureKind: CompletionFailureKind.Context, outcome: 'Error' })
+      return null
+    })
+    coreMocks.consumeLastProviderErrorMessage.mockReturnValueOnce('The request exceeded the provider transport size limit.')
+    const duty = new ReActLLMDuty({ input: 'Continue.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    await expect(duty['callAgentModel'](transcript, 'Follow the request.', [], { isRecoveryAttempt: false })).rejects.toMatchObject({ canRetryWithCompaction: true })
+    coreMocks.prompt.mockResolvedValue({ output: 'Done.' })
+    await duty['callAgentModel'](transcript, 'Follow the request.', [], { isRecoveryAttempt: true, isContextRecoveryAttempt: true })
+    await duty['callAgentModel'](transcript, 'Follow the request.', [], { isRecoveryAttempt: false })
+    expect(coreMocks.prompt.mock.calls.slice(1).every(([, params]) => params.disableContextCompaction)).toBe(true)
+    expect(transcript.some((message) => message.role === 'assistant' && message.compactionContext)).toBe(false)
+    expect(transcript).toEqual(expect.arrayContaining([
+      { role: 'user', content: 'Keep exact evidence.' },
+      { role: 'assistant', content: 'Inspection completed.', reasoningItems: [] },
+      { role: 'user', content: 'Exclude the green-shirt reference.' }
+    ]))
+  })
+
+  it.each([false, true])('records compacted responses safely when tool calls are deferred ($0)', async (deferred) => {
+    const calls = Array.from({ length: deferred ? AGENT_MAX_PARALLEL_TOOL_CALLS + 1 : 1 }, (_, index) =>
+      toolCall(`lookup-compact-${index}`, CALLABLE_TOOL_NAME, { query: String(index) })
+    )
+    const call = calls[0]!
+    const context = {
+      provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol', binding: 'connection',
+      output: [{ type: 'compaction', id: 'cmp', encrypted_content: 'opaque' }, ...calls.map((item) => ({ type: 'function_call', call_id: item.id }))],
+      estimatedTokens: 100, sourceTranscript: [{ role: 'user' as const, content: 'Find Leon.' }, { role: 'assistant' as const, content: '', toolCalls: calls }]
+    }
+    const callModel = vi.fn().mockResolvedValueOnce({ toolCalls: calls, compactionContext: context })
+      .mockResolvedValueOnce({ textContent: 'Leon found.' })
+    const result = await runAgentLoop({
+      transcript: [{ role: 'user', content: 'Find Leon.' }], catalog: createCatalog(), callModel,
+      executeFunction: async () => ({ execution: { function: callable.qualifiedName, status: 'success', observation: 'Leon found.', requestedToolInput: '{}' } }),
+      loadAgentSkill: async () => null
+    })
+
+    if (deferred) {
+      expect(result.transcript[0]).toEqual({ role: 'user', content: 'Find Leon.' })
+      expect(result.transcript[1]).not.toHaveProperty('compactionContext')
+      expect(result.transcript.filter((message) => message.role === 'tool')).toHaveLength(AGENT_MAX_PARALLEL_TOOL_CALLS)
+    } else {
+      expect(result.transcript[0]).toMatchObject({ role: 'assistant', compactionContext: context })
+      expect(result.transcript[1]).toMatchObject({ role: 'tool', toolCallId: call.id })
+      expect(result.transcript.filter((message) => message.role === 'user')).toHaveLength(0)
+    }
+    expect(JSON.stringify(result.transcript)).toContain('Leon found.')
+  })
+
+  it('does not dispatch a request after owner cancellation', async () => {
+    const controller = new AbortController()
+    const reason = new Error('Owner canceled')
+    controller.abort(reason)
+    const duty = new ReActLLMDuty({ input: 'Continue.', signal: controller.signal })
+
+    await expect(duty['callAgentModel']([], 'Follow the request.', [], { isRecoveryAttempt: false })).rejects.toBe(reason)
+    expect(coreMocks.prompt).not.toHaveBeenCalled()
+  })
+})
+
+describe('completion review deadline', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(LogHelper, 'warning').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it.each([
+    { clarification: false, atLimit: false },
+    { clarification: false, atLimit: true },
+    { clarification: true, atLimit: false },
+    { clarification: true, atLimit: true }
+  ])('releases the draft when review stalls: %j', async ({ clarification, atLimit }) => {
+    const answer = clarification ? 'Which recipient should I use?' : 'The verified receipt is release-42.'
+    let reviewSignal: AbortSignal | undefined
+    let finishLateReview!: (value: { textContent: string }) => void
+    const callModel = vi.fn<AgentLoopParams['callModel']>(async (_messages, _tools, options) => {
+      if (!options.isCompletionReview) {
+        return clarification
+          ? { toolCalls: [toolCall('recipient', AGENT_CLARIFICATION_TOOL_NAME, { question: answer })] }
+          : { textContent: answer }
+      }
+
+      reviewSignal = options.signal
+      // A stalled adapter may ignore cancellation; its late verdict must be ignored.
+      return new Promise((resolve) => { finishLateReview = resolve })
+    })
+    const pending = runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Deliver the verified receipt.' }],
+      catalog: createCatalog(), initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'Verified release-42.'
+      }],
+      maxIterations: atLimit ? 0 : 1,
+      callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    let settled = false
+    void pending.then(() => { settled = true })
+
+    await vi.advanceTimersByTimeAsync(AGENT_COMPLETION_REVIEW_TIMEOUT_MS - 1)
+    expect(settled).toBe(false)
+    expect(reviewSignal?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    const result = await pending
+
+    expect(result).toMatchObject({ answer, intent: clarification ? 'clarification' : 'error' })
+    expect(reviewSignal?.aborted).toBe(true)
+    expect(callModel).toHaveBeenCalledTimes(2)
+    expect(LogHelper.warning).toHaveBeenCalledWith('Agent completion review timed out; sending the drafted answer')
+    expect(vi.getTimerCount()).toBe(0)
+
+    finishLateReview({ textContent: JSON.stringify({ status: 'continue', reason: 'A late verdict.' }) })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(result.answer).toBe(answer)
+    expect(callModel).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the deadline when review completes normally', async () => {
+    let reviewSignal: AbortSignal | undefined
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Report the receipt.' }],
+      catalog: createCatalog(), initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'Verified release-42.'
+      }],
+      callModel: async (_messages, _tools, options) => {
+        if (!options.isCompletionReview) {
+          return { textContent: 'Verified release-42.' }
+        }
+
+        reviewSignal = options.signal
+        return { textContent: JSON.stringify({ status: 'complete', reason: 'The receipt is verified.' }) }
+      },
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    expect(result).toMatchObject({ answer: 'Verified release-42.', intent: 'answer' })
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(AGENT_COMPLETION_REVIEW_TIMEOUT_MS)
+    expect(reviewSignal?.aborted).toBe(false)
+    expect(LogHelper.warning).not.toHaveBeenCalled()
+  })
+
+  it('shares the deadline across unusable review retries', async () => {
+    const signals: AbortSignal[] = []
+    const callModel = vi.fn<AgentLoopParams['callModel']>(async (_messages, _tools, options) => {
+      if (!options.isCompletionReview) {
+        return { textContent: 'Verified release-42.' }
+      }
+
+      signals.push(options.signal!)
+      if (signals.length === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20_000))
+        return { textContent: '{"status":', isTruncated: true }
+      }
+
+      return new Promise(() => {})
+    })
+    const pending = runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Report the receipt.' }],
+      catalog: createCatalog(), initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'Verified release-42.'
+      }],
+      callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+
+    await vi.advanceTimersByTimeAsync(AGENT_COMPLETION_REVIEW_TIMEOUT_MS)
+    expect(await pending).toMatchObject({ answer: 'Verified release-42.', intent: 'error' })
+    expect(signals).toHaveLength(2)
+    expect(signals[0]).toBe(signals[1])
+    expect(signals[1]?.aborted).toBe(true)
+    expect(callModel).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('model response status', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.clearAllMocks()
+    coreMocks.prompt.mockReset()
+
+    const modelState = CONFIG_STATE.getModelState()
+    vi.spyOn(modelState, 'getAgentProvider').mockReturnValue(LLMProviders.OpenAI)
+    vi.spyOn(modelState, 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI, model: 'gpt-6-sol'
+    })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({
+      reasoning: 'on', speed: 'auto'
+    })
+    vi.spyOn(LogHelper, 'warning').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const statuses = (): ModelResponseStatus[] => coreMocks.emitToChatClients.mock.calls
+    .filter(([event]) => event === 'model-response-status')
+    .map(([, status]) => status)
+
+  it.each([
+    { names: [AGENT_TOOLKIT_LOADER_NAME], goal: TurnPhase.ToolSchemas },
+    { names: [AGENT_SKILL_TOOL_NAME], goal: TurnPhase.Skill },
+    { names: [AGENT_PLAN_TOOL_NAME], goal: TurnPhase.Plan },
+    { names: [AGENT_CLARIFICATION_TOOL_NAME], goal: TurnPhase.Clarification },
+    { names: [AGENT_CANCELLATION_TOOL_NAME], goal: TurnPhase.Cancellation },
+    { names: ['load_ui'], goal: TurnPhase.VisualSetup },
+    { names: ['preview_ui'], goal: TurnPhase.Visual },
+    { names: ['present_ui'], goal: TurnPhase.VisualPresentation },
+    { names: [CALLABLE_TOOL_NAME], goal: TurnPhase.ToolRequest },
+    { names: [AGENT_TOOLKIT_LOADER_NAME, CALLABLE_TOOL_NAME], goal: TurnPhase.Request },
+    { names: [], goal: TurnPhase.Answer }
+  ])('records one request with its actual $goal purpose', async ({ names, goal }) => {
+    coreMocks.prompt.mockResolvedValue({
+      output: names.length ? '' : 'Done.',
+      toolCalls: names.map((name, index) => ({
+        id: `call-${index}`, type: 'function', function: { name, arguments: '{}' }
+      }))
+    })
+    const duty = new ReActLLMDuty({ input: 'Follow the request.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    await runWithTurnTiming('request-category', null, async () => {
+      await duty['callAgentModel']([], 'Follow the request.', names.map((name) => ({
+        type: 'function', function: { name, description: 'Fixture action', parameters: { type: 'object' } }
+      })), { isRecoveryAttempt: false })
+
+      const lifecycle = getTurnTimings().find((timing) => timing.goal === TurnPhase.Lifecycle)
+      const requests = getTurnTimings().filter((timing) =>
+        timing.parentId === lifecycle?.id && timing.goal !== TurnPhase.Context
+      )
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.goal).toBe(goal)
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    })
+  })
+
+  it.each(['review', 'owner', 'run'] as const)('honors %s cancellation during a productive completion review', async (cancellation) => {
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now())
+    const owner = new AbortController()
+    const ownerReason = new Error('Owner canceled')
+    const budget = cancellation === 'run' ? new AgentRunBudget(Date.now() + 10_000) : undefined
+    let params!: CompletionParams
+    coreMocks.prompt.mockImplementationOnce((_messages, input: CompletionParams) => {
+      params = input
+      return new Promise((_resolve, reject) => {
+        input.cancellationSignal?.addEventListener('abort', () => {
+          reject(input.cancellationSignal?.reason)
+        }, { once: true })
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Report the receipt.', signal: owner.signal })
+    Object.assign(duty, { runBudget: budget, writeAgentPromptLog: vi.fn() })
+    const callModel = vi.fn<AgentLoopParams['callModel']>(async (messages, tools, options) => {
+      return options.isCompletionReview
+        ? duty['callAgentModel'](messages, 'Follow the request.', tools, options)
+        : { textContent: 'Verified release-42.' }
+    })
+    const pending = runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Report the receipt.' }],
+      catalog: createCatalog(), signal: owner.signal, runBudget: budget,
+      initialExecutionHistory: [{
+        function: callable.qualifiedName, status: 'success', observation: 'Verified release-42.'
+      }],
+      callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+    }).then((result) => result, (error) => error)
+
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      if (cancellation === 'owner') {
+        owner.abort(ownerReason)
+      } else {
+        const duration = cancellation === 'run' ? 10_000 : AGENT_COMPLETION_REVIEW_TIMEOUT_MS
+        for (let elapsed = 0; elapsed < duration; elapsed += 5_000) {
+          params.onReasoningToken?.('Checking evidence.')
+          params.onToken?.('{')
+          await vi.advanceTimersByTimeAsync(5_000)
+        }
+      }
+
+      const result = await pending
+      expect(params.cancellationSignal?.aborted).toBe(true)
+      expect(callModel).toHaveBeenCalledTimes(2)
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+      if (cancellation === 'owner') {
+        expect(result).toBe(ownerReason)
+      } else if (cancellation === 'run') {
+        expect(result.intent).toBe('blocked')
+        expect(result.answer).toBe('Verified release-42.')
+      } else {
+        expect(result).toMatchObject({ intent: 'error', answer: 'Verified release-42.' })
+        expect(duty['continuationSummaryFailed']).toBe(false)
+      }
+    } finally {
+      budget?.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('allows accepted reasoning to finish within the advertised response deadline', async () => {
+    const runChatCompletion = vi.fn(async (_messages, params: CompletionParams) => {
+      params.onStreamEvent?.({
+        type: 'provider-event', providerEventType: 'response.in_progress', requestAccepted: true
+      })
+      await new Promise((resolve) => setTimeout(resolve, 135_000))
+      return { data: { choices: [{ message: { content: 'Done.' }, finish_reason: 'stop' }] } }
+    })
+    coreMocks.prompt.mockImplementation((history, params) => runCompletionAttempt(
+      { modelName: 'test-model', runChatCompletion }, LLMProviders.OpenAI, history,
+      { ...params, data: null, remoteProviderErrorRetries: 0 } as PreparedCompletionParams,
+      'reasoning-deadline-test', vi.fn(), vi.fn()
+    ))
+    const duty = new ReActLLMDuty({ input: 'Review the evidence.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    let settled = false
+    const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false
+    }).finally(() => {
+      settled = true
+    })
+    await vi.advanceTimersByTimeAsync(120_001)
+    expect(settled).toBe(false)
+    expect(runChatCompletion).toHaveBeenCalledOnce()
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect((await pending)?.textContent).toBe('Done.')
+    expect(runChatCompletion).toHaveBeenCalledOnce()
+    expect(statuses().at(-1)?.state).toBe(ModelResponseState.Completed)
+  })
+
+  it('lets productive tool generation finish after the finishing reserve begins', async () => {
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now())
+    const budget = new AgentRunBudget(Date.now() + 180_000)
+    let params!: CompletionParams
+    let finish!: (result: { output: string }) => void
+    coreMocks.prompt.mockImplementationOnce((_messages, input: CompletionParams) => {
+      params = input
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Finish the deliverable.' })
+    const catalog = createCatalog()
+    Object.assign(duty, { runBudget: budget, writeAgentPromptLog: vi.fn() })
+    const pending = runWithConversationSession({ sessionId: 'productive-generation' }, () =>
+      duty['callAgentModel']([], 'Follow the request.', catalog.tools, {
+        isRecoveryAttempt: false
+      }, undefined, catalog.functionsByToolName)
+    )
+
+    try {
+      for (let elapsed = 0; elapsed < 120_000; elapsed += 20_000) {
+        params.onStreamEvent?.({ type: 'tool-input-delta' })
+        params.onToolCall?.(toolCall('draft', CALLABLE_TOOL_NAME, {
+          query: `Partial content at ${elapsed}`
+        }))
+        await vi.advanceTimersByTimeAsync(20_000)
+      }
+
+      expect(budget.isFinishing).toBe(true)
+      expect(budget.remainingMs).toBe(60_000)
+      expect(params.cancellationSignal?.aborted).toBe(false)
+      finish({ output: 'Done.' })
+      expect(await pending).toMatchObject({ textContent: 'Done.' })
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    } finally {
+      budget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('enters the finishing pass once when operational recovery reaches the reserve', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const budget = new AgentRunBudget(Date.now() + 180_000)
+    const callModel = vi.fn()
+      .mockImplementationOnce(async () => {
+        clock.mockReturnValue(125_000)
+        throw new AgentModelResponseTimeoutError()
+      })
+      .mockResolvedValueOnce({ textContent: 'Delivered from verified evidence.' })
+      .mockResolvedValueOnce({ textContent: JSON.stringify({ status: 'complete', reason: 'Verified.' }) })
+
+    try {
+      const result = await runAgentLoopWithCompletionReview({
+        transcript: [{ role: 'user', content: 'Deliver the verified results.' }],
+        catalog: createCatalog(), runBudget: budget,
+        callModel, executeFunction: vi.fn(), loadAgentSkill: async () => null
+      })
+
+      expect(result.answer).toBe('Delivered from verified evidence.')
+      expect(JSON.stringify(callModel.mock.calls[1]?.[0])).toContain('execution_finishing_pass')
+      expect(budget.remainingMs).toBe(55_000)
+    } finally {
+      budget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('uses monotonic remaining time and imposes no deadline when omitted', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const unlimited = new AgentRunBudget()
+    const budget = new AgentRunBudget(Date.now() + 180_000)
+
+    try {
+      vi.setSystemTime(Date.now() - 3_600_000)
+      clock.mockReturnValue(125_000)
+      expect(budget.remainingMs).toBe(55_000)
+      expect(budget.isFinishing).toBe(true)
+      expect(budget.capTimeout(120_000)).toBe(55_000)
+      expect(unlimited.signal).toBeUndefined()
+      expect(unlimited.remainingMs).toBeUndefined()
+      expect(unlimited.isFinishing).toBe(false)
+
+      clock.mockReturnValue(180_000)
+      expect(() => budget.throwIfExpired()).toThrow(AgentRunDeadlineError)
+    } finally {
+      budget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it.each([false, true])('does not renew the run deadline for productive generation (review=%s)', async (review) => {
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now())
+    const budget = new AgentRunBudget(Date.now() + 30_000)
+    let params!: CompletionParams
+    coreMocks.prompt.mockImplementationOnce((_messages, input: CompletionParams) => {
+      params = input
+      return new Promise((_resolve, reject) => {
+        input.cancellationSignal?.addEventListener('abort', () => {
+          reject(input.cancellationSignal?.reason)
+        }, { once: true })
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Finish the deliverable.' })
+    Object.assign(duty, { runBudget: budget, writeAgentPromptLog: vi.fn() })
+    const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false, isCompletionReview: review
+    }).then(() => null, (error) => error)
+
+    try {
+      for (let elapsed = 0; elapsed < 30_000; elapsed += 5_000) {
+        params.onReasoningToken?.('Working.')
+        await vi.advanceTimersByTimeAsync(5_000)
+      }
+
+      expect(await pending).toBeInstanceOf(AgentRunDeadlineError)
+      expect(params.cancellationSignal?.aborted).toBe(true)
+      expect(params.timeout).toBe(review ? 30_000 : 15_000)
+      if (review) {
+        expect(params.maxRetries).toBeGreaterThan(0)
+        expect(params.remoteProviderErrorRetries).toBe(0)
+      }
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    } finally {
+      budget.dispose()
+      clock.mockRestore()
+    }
+  })
+
+  it('preserves native-admitted evidence during output recovery and reduces it only after context rejection', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.LlamaCPP, model: 'local.gguf'
+    })
+    coreMocks.getAgentNativeContextWindowTokens.mockResolvedValueOnce(32_768)
+    coreMocks.prompt.mockResolvedValueOnce({ output: 'Done.', usedInputTokens: 100 })
+    const duty = new ReActLLMDuty({ input: 'Inspect the files.' })
+    const summarize = vi.spyOn(duty as unknown as {
+      prepareContinuation(): Promise<AgentToolTranscriptMessage[]>
+    }, 'prepareContinuation').mockResolvedValue([])
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: ' '.repeat(140_000) }]
+
+    await duty['callAgentModel'](transcript, 'Follow the request.', [], {
+      isRecoveryAttempt: true, isOutputRecoveryAttempt: true
+    })
+
+    expect(summarize).not.toHaveBeenCalled()
+    expect(coreMocks.prompt.mock.calls[0]?.[0]).toEqual(transcript)
+    expect(coreMocks.prompt.mock.calls[0]?.[1].maxTokens).toBe(32_768)
+    expect(statuses().at(-1)?.contextUsage?.contextWindowTokens).toBe(32_768)
+
+    coreMocks.getAgentNativeContextWindowTokens.mockResolvedValueOnce(32_768)
+    coreMocks.prompt.mockResolvedValueOnce({ output: 'Recovered.', usedInputTokens: 50 })
+    await duty['callAgentModel'](transcript, 'Follow the request.', [], {
+      isRecoveryAttempt: true, isContextRecoveryAttempt: true
+    })
+    expect(summarize).toHaveBeenCalledOnce()
+  })
+
+  it.each([undefined, 16_384])('uses native admission for recovery above the estimated target (capacity=%s)', async (capacity) => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.LlamaCPP, model: 'local.gguf'
+    })
+    coreMocks.getAgentNativeContextWindowTokens.mockResolvedValueOnce(capacity)
+    coreMocks.prompt.mockResolvedValueOnce({ output: 'Verified release-42.', usedInputTokens: 6_000 })
+    const duty = new ReActLLMDuty({ input: 'Report the receipt.' })
+    Object.assign(duty, { continuationSummaryFailed: true, writeAgentPromptLog: vi.fn() })
+    const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Report release-42.' }]
+    const request = duty['callAgentModel'](transcript, 'Required instructions. '.repeat(2_000), [], {
+      isRecoveryAttempt: true, isContextRecoveryAttempt: true
+    })
+
+    if (capacity) {
+      await expect(request).resolves.toMatchObject({ textContent: 'Verified release-42.' })
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    } else {
+      await expect(request).rejects.toMatchObject({ failureKind: CompletionFailureKind.Context })
+      expect(coreMocks.prompt).not.toHaveBeenCalled()
+    }
+  })
+
+  it('admits a first review before summarizing already recovered evidence again', async () => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.LlamaCPP, model: 'local.gguf'
+    })
+    coreMocks.getAgentNativeContextWindowTokens.mockResolvedValueOnce(16_384)
+    coreMocks.prompt.mockResolvedValueOnce({
+      output: JSON.stringify({ reason: 'The receipt matches.', status: 'complete', out_of_scope_steps: [] }),
+      usedInputTokens: 6_000
+    })
+    const duty = new ReActLLMDuty({ input: 'Report the verified receipt.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const summarize = vi.spyOn(duty as unknown as {
+      prepareContinuation(): Promise<AgentToolTranscriptMessage[]>
+    }, 'prepareContinuation')
+    const transcript: AgentToolTranscriptMessage[] = [{ role: 'user', content: 'Report release-42.' }]
+
+    await duty['callAgentModel'](transcript, 'Required instructions. '.repeat(2_000), [], {
+      isRecoveryAttempt: false, isCompletionReview: true, isContextRecoveryAttempt: true
+    })
+
+    expect(summarize).not.toHaveBeenCalled()
+    expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    expect(coreMocks.prompt.mock.calls[0]![0]).toEqual(transcript)
+  })
+
+  it('retains the prepared prompt estimate when an adapter reports no input usage', async () => {
+    coreMocks.prompt.mockResolvedValueOnce({
+      output: 'Done.',
+      usedInputTokens: 0
+    })
+    const duty = new ReActLLMDuty({ input: 'Inspect the files.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    await duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false
+    })
+
+    const preparedUsage = statuses()[0]?.contextUsage
+
+    expect(preparedUsage?.contextUsedTokens).toBeGreaterThan(0)
+    expect(preparedUsage?.contextUsageEstimated).toBe(true)
+    expect(statuses().at(-1)?.contextUsage).toEqual(preparedUsage)
+  })
+
+  it('keeps latest prompt occupancy isolated per session and active model', async () => {
+    vi.mocked(CONFIG_STATE.getModelState().getAgentTarget).mockRestore()
+    coreMocks.prompt
+      .mockResolvedValueOnce({ output: 'First answer.', usedInputTokens: 105_000 })
+      .mockResolvedValueOnce({ output: 'Second answer.', usedInputTokens: 200_000 })
+      .mockResolvedValueOnce({ output: 'Continued answer.', usedInputTokens: 42_000 })
+    const firstContext = {
+      sessionId: 'first-session',
+      modelTarget: 'openai/gpt-6.1-sol'
+    }
+    const secondContext = {
+      sessionId: 'second-session',
+      modelTarget: 'minimax/MiniMax-M3'
+    }
+    const first = new ReActLLMDuty({ input: 'First request.' })
+    const second = new ReActLLMDuty({ input: 'Second request.' })
+    Object.assign(first, { writeAgentPromptLog: vi.fn() })
+    Object.assign(second, { writeAgentPromptLog: vi.fn() })
+    const callOptions = { isRecoveryAttempt: false }
+
+    await Promise.all([
+      runWithConversationSession(firstContext, () =>
+        first['callAgentModel']([], 'Follow the first request.', [], callOptions)
+      ),
+      runWithConversationSession(secondContext, () =>
+        second['callAgentModel']([], 'Follow the second request.', [], callOptions)
+      )
+    ])
+
+    expect(statuses().find((status) => status.sessionId === firstContext.sessionId)
+      ?.contextUsage?.contextUsageEstimated).toBe(true)
+    expect(statuses().findLast((status) => status.sessionId === firstContext.sessionId)
+      ?.contextUsage).toMatchObject({
+      contextUsedTokens: 105_000,
+      contextWindowTokens: 1_050_000,
+      contextUsagePercent: 10,
+      contextUsageEstimated: false,
+      contextTarget: { provider: 'openai', model: 'gpt-6.1-sol' },
+      contextTokenBreakdown: { system: expect.any(Number), tools: expect.any(Number) }
+    })
+    expect(statuses().findLast((status) => status.sessionId === secondContext.sessionId)
+      ?.contextUsage).toMatchObject({
+      contextUsedTokens: 200_000,
+      contextWindowTokens: 1_000_000,
+      contextUsagePercent: 20,
+      contextUsageEstimated: false,
+      contextTarget: { provider: 'minimax', model: 'MiniMax-M3' },
+      contextTokenBreakdown: { system: expect.any(Number), tools: expect.any(Number) }
+    })
+
+    await runWithConversationSession(firstContext, () =>
+      first['callAgentModel']([], 'Follow the compacted transcript.', [], callOptions)
+    )
+
+    expect(first['contextUsage']?.contextUsagePercent).toBe(4)
+    expect(first['totalInputTokens']).toBe(147_000)
+    expect(second['contextUsage']?.contextUsagePercent).toBe(20)
+    expect(coreMocks.prompt).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    {
+      provider: LLMProviders.OpenAI,
+      model: 'gpt-6.1-sol',
+      taskReasoning: 'high',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.Anthropic,
+      model: 'claude-opus-5-5',
+      taskReasoning: 'high',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.Anthropic,
+      model: 'claude-opus-5-5',
+      taskReasoning: 'on',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.Anthropic,
+      model: 'claude-opus-5-5',
+      taskReasoning: 'auto',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.OpenAI,
+      model: 'gpt-6.1-sol',
+      taskReasoning: 'on',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.DeepSeek,
+      model: 'deepseek-flash',
+      taskReasoning: 'high',
+      reviewEffort: 'low'
+    },
+    {
+      provider: LLMProviders.OpenRouter,
+      model: 'z-ai/glm-5-turbo',
+      taskReasoning: 'on',
+      reviewEffort: undefined
+    },
+    {
+      provider: LLMProviders.OpenAI,
+      model: 'uncatalogued-model',
+      taskReasoning: 'high',
+      reviewEffort: 'high'
+    }
+  ] as const)(
+    'defaults review to supported low effort with $taskReasoning task reasoning for $provider/$model', async ({ provider, model, taskReasoning, reviewEffort }) => {
+      vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+        provider, model
+      })
+      vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({
+        reasoning: taskReasoning, speed: 'fast'
+      })
+      coreMocks.prompt.mockImplementation(async (_messages, params) => {
+        prepareCompletionRequest(
+          params,
+          provider,
+          CONFIG_STATE.getModelState().getAgentTarget()
+        )
+
+        return { output: 'Done.' }
+      })
+      const duty = new ReActLLMDuty({ input: 'Answer the question.' })
+      Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+      for (const phase of ['task', 'review', 'inspection']) {
+        await duty['callAgentModel']([], 'Follow the request.', [], {
+          isRecoveryAttempt: false,
+          isCompletionReview: phase === 'review',
+          isImageInspection: phase === 'inspection'
+        })
+      }
+
+      const taskParams = coreMocks.prompt.mock.calls[0]![1]
+      const reviewParams = coreMocks.prompt.mock.calls[1]![1]
+      expect(taskParams.reasoningEffort).toBe(
+        taskReasoning === 'on' ? undefined : taskReasoning === 'auto' ? 'medium' : 'high'
+      )
+      expect(reviewParams.reasoningEffort).toBe(reviewEffort)
+      expect(coreMocks.prompt.mock.calls[2]![1].reasoningEffort).toBe(reviewEffort)
+      expect(reviewParams.reasoningUseDefaultEffort).toBe(
+        reviewEffort === undefined ? true : undefined
+      )
+      expect(taskParams.serviceTier).toBe('priority')
+      expect(reviewParams.serviceTier).toBe('priority')
+      expect(reviewParams.toolChoice).toBe('none')
+      expect(reviewParams.disableThinking).not.toBe(true)
+      expect(Boolean(reviewParams.data)).toBe(
+        provider === LLMProviders.OpenAI && model !== 'uncatalogued-model'
+      )
+      if (provider === LLMProviders.Anthropic) {
+        expect(reviewParams.reasoningEffortBaseline).toBe(
+          taskReasoning === 'auto' ? 'medium' : taskReasoning
+        )
+      }
+    }
+  )
+
+  it.each([0, 1])('uses low reasoning and disables tools for clarification review with %i operational turns', async (maxIterations) => {
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.OpenAI, model: 'gpt-6.1-sol'
+    })
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({
+      reasoning: 'high', speed: 'fast'
+    })
+    coreMocks.prompt
+      .mockResolvedValueOnce({
+        output: '',
+        toolCalls: [toolCall('choose-recipient', AGENT_CLARIFICATION_TOOL_NAME, {
+          question: 'Which recipient should I use?'
+        })]
+      })
+      .mockResolvedValueOnce({ output: JSON.stringify({
+        status: 'complete', reason: 'The owner must choose the recipient.'
+      }) })
+    const duty = new ReActLLMDuty({ input: 'Send the document.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Send the document.' }],
+      catalog: createCatalog(),
+      maxIterations,
+      callModel: (messages, tools, options) =>
+        duty['callAgentModel'](messages, AGENT_SYSTEM_PROMPT, tools, options),
+      executeFunction: vi.fn(),
+      loadAgentSkill: async () => null
+    })
+
+    expect(result.intent).toBe('clarification')
+    expect(coreMocks.prompt).toHaveBeenCalledTimes(2)
+    expect(coreMocks.prompt.mock.calls[0]?.[1].reasoningEffort).toBe('high')
+    expect(coreMocks.prompt.mock.calls[1]?.[1]).toMatchObject({
+      reasoningEffort: 'low',
+      toolChoice: 'none',
+      disableContextCompaction: true
+    })
+  })
+
+  it.each([false, true])('accounts for complete model requests independently of visible thinking (%s)', (withThinking) => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(2_500)
+    const duty = new ReActLLMDuty({ input: 'Look up the result.' })
+    Object.assign(duty, {
+      hasFinalizedAnswer: true, executionStartedAt: 1_000,
+      lastExecutionHistory: [{
+        function: 'test.lookup.run', status: 'success', observation: 'Found it.',
+        startedAt: 5_000, durationMs: 5_000
+      }]
+    })
+    duty['observeCompletionMetrics']({ phase: 'agent', completionStartedAt: 1_000, completedAt: 5_000 })
+    duty['observeCompletionMetrics']({ phase: 'final_answer', completionStartedAt: 10_000, completedAt: 12_000 })
+    if (withThinking) {
+      duty['responseTraceCollector'].recordReasoning('thought', 'Checking the request.', 'agent')
+      duty['responseTraceCollector'].recordInference({
+        attemptId: 'thinking', startedAt: 2_000, elapsedMs: 1_000, phase: 'agent',
+        provider: LLMProviders.OpenAI, duty: LLMDuties.ReAct, transport: 'http',
+        outcome: 'completed', inferenceTimeoutMs: 10_000, streamIdleTimeoutMs: 10_000,
+        providerEventCount: 1, providerCompleted: true, lastEvent: 'finish'
+      })
+    }
+    now.mockReturnValue(12_000)
+    expect(duty['makeDutyResult']('Done.').data?.['llmMetrics']).toMatchObject({
+      durationMs: 11_000,
+      otherProcessingDurationMs: 0
+    })
+  })
+
+  it('reports review time and retries even when an earlier review fails', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    vi.spyOn(CONFIG_STATE.getModelState(), 'getAgentTarget').mockReturnValue({
+      provider: LLMProviders.Anthropic, model: 'claude-opus-5-5'
+    })
+    const duty = new ReActLLMDuty({ input: 'Check the result.' })
+    Object.assign(duty, {
+      writeAgentPromptLog: vi.fn(), hasFinalizedAnswer: true, executionStartedAt: 1_000
+    })
+    coreMocks.prompt
+      .mockImplementationOnce(async (_messages, params) => {
+        expect(params.data).toBeUndefined()
+        now.mockReturnValue(1_200)
+        throw new Error('Connection interrupted')
+      })
+      .mockImplementationOnce(async (_messages, params) => {
+        expect(params.data).toMatchObject({
+          required: ['reason', 'status', 'out_of_scope_steps'],
+          additionalProperties: false
+        })
+        for (const attemptId of ['retry-first', 'retry-second']) {
+          params.onAttempt({ attemptId, outcome: 'started' })
+          params.onAttempt({ attemptId, outcome: 'completed' })
+        }
+        now.mockReturnValue(1_500)
+
+        return { output: { status: 'complete', reason: 'Verified.', out_of_scope_steps: [] } }
+      })
+
+    await expect(duty['callAgentModel']([], 'Check evidence.', [], {
+      isRecoveryAttempt: false, isCompletionReview: true
+    })).rejects.toThrow('Connection interrupted')
+    await duty['callAgentModel']([], 'Check evidence.', [], {
+      isRecoveryAttempt: false, isCompletionReview: true, isCompletionReviewRetry: true
+    })
+
+    expect(duty['makeDutyResult']('Done.').data?.['llmMetrics']).toMatchObject({
+      reviewCount: 1, reviewRetryCount: 2, reviewDurationMs: 500, durationMs: 500,
+      otherProcessingDurationMs: 0
+    })
+    now.mockReturnValue(2_500)
+    expect(duty['makeDutyResult']('Done.').data?.['llmMetrics']).toMatchObject({
+      durationMs: 1_500, otherProcessingDurationMs: 1_000
+    })
+    expect(duty['responseTraceCollector'].snapshot({}).inferences).toEqual([
+      expect.objectContaining({ attemptId: 'retry-first', phase: 'review' }),
+      expect.objectContaining({ attemptId: 'retry-second', phase: 'review' })
+    ])
+  })
+
+  it.each([false, true])('reports observed stream activity without adding chat history (review=%s)', async (review) => {
+    let finish!: (result: { output: string }) => void
+    let params!: CompletionParams
+    coreMocks.prompt.mockImplementationOnce((_messages, input) => {
+      params = input
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Inspect the files.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false, isCompletionReview: review
+    })
+
+    try {
+      expect(params.toolChoice).toBe(review ? 'none' : 'auto')
+      expect(params.disableContextCompaction).toBe(review)
+      expect(params.systemPrompt).toBe('Follow the request.')
+      expect(statuses().at(-1)?.state).toBe(review ? ModelResponseState.Reviewing : ModelResponseState.Waiting)
+      params.onStreamEvent?.({ type: 'stream-open' })
+      params.onStreamEvent?.({ type: 'reasoning-start' })
+      await vi.advanceTimersByTimeAsync(AGENT_TOOL_CALL_DIAGNOSIS_DELAY_MS)
+      expect(statuses().map((status) => status.state)).toEqual(review
+        ? [ModelResponseState.Reviewing, ModelResponseState.Reviewing, ModelResponseState.Reviewing]
+        : [ModelResponseState.Waiting, ModelResponseState.Connected, ModelResponseState.Reasoning]
+      )
+      expect(duty['responseTraceCollector'].snapshot({}).progressMessages).toBeUndefined()
+      expect(coreMocks.emitAnswerToChatClients.mock.calls.some(([payload]) =>
+        payload.historyMode === 'system_widget'
+      )).toBe(false)
+      expect(LogHelper.warning).toHaveBeenCalledWith(
+        expect.stringContaining('approximate input tokens=')
+      )
+      expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    } finally {
+      finish({ output: 'Done.' })
+      await pending
+    }
+    expect(statuses().at(-1)?.state).toBe(ModelResponseState.Completed)
+    expect(new Set(statuses().map((status) => status.requestId)).size).toBe(1)
+  })
+
+  it.each(['text', 'tool-input', 'internal-tool', 'completed', 'failed', 'canceled', 'owner-update'])(
+    'clears model waiting on %s and ignores late stream events', async (state) => {
+      let finish!: (result: { output: string }) => void
+      let fail!: (error: Error) => void
+      let params!: CompletionParams
+      coreMocks.prompt.mockImplementationOnce((_messages, input) => {
+        params = input
+        return new Promise((resolve, reject) => {
+          finish = resolve
+          fail = reject
+        })
+      })
+      const controller = new AbortController()
+      const manager = new ConversationSessionManager()
+      const turn = manager.openAgentTurn('model-status')
+      const receipts: Array<Promise<boolean>> = []
+      const duty = new ReActLLMDuty({ input: 'Inspect files.', signal: controller.signal })
+      Object.assign(duty, {
+        writeAgentPromptLog: vi.fn(),
+        getOwnerMessageSignal: turn.getOwnerMessageSignal,
+        agentTurnSignal: turn.signal
+      })
+      const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+        isRecoveryAttempt: false
+      }).then(() => null, (error) => error)
+      try {
+        if (state === 'text') {
+          params.onToken?.('Found the files.')
+        } else if (state === 'tool-input') {
+          params.onStreamEvent?.({ type: 'tool-input-start' })
+        } else if (state === 'internal-tool') {
+          params.onToolCall?.(toolCall('plan', AGENT_PLAN_TOOL_NAME, {}))
+        } else if (state === 'completed') {
+          finish({ output: 'Done.' })
+          await pending
+        } else if (state === 'failed') {
+          fail(new Error('Provider failed.'))
+          await pending
+        } else if (state === 'owner-update') {
+          receipts.push(manager.queueAgentMessage('model-status', async () => ({
+            role: 'user', content: 'Stop the current task.'
+          }))!)
+          expect(params.cancellationSignal?.aborted).toBe(true)
+        } else {
+          controller.abort(new Error('Owner canceled.'))
+        }
+        expect(statuses().at(-1)?.state).toBe(ModelResponseState.Completed)
+        const count = statuses().length
+        params.onStreamEvent?.({ type: 'reasoning-start' })
+        await vi.advanceTimersByTimeAsync(AGENT_TOOL_CALL_WAIT_NOTICE_DELAY_MS)
+        expect(statuses()).toHaveLength(count)
+      } finally {
+        finish({ output: 'Done.' })
+        const error = await pending
+        if (state === 'canceled') {
+          expect(error).toBe(controller.signal.reason)
+        }
+        if (state === 'owner-update') {
+          expect(error).toBe(turn.getOwnerMessageSignal().reason)
+        }
+        turn.close()
+        expect(await Promise.all(receipts)).toEqual(state === 'owner-update' ? [false] : [])
+      }
+    }
+  )
+
+  it('reports retries without resetting the total elapsed time', async () => {
+    let finish!: (result: { output: string }) => void
+    let params!: CompletionParams
+    coreMocks.prompt.mockImplementationOnce((_messages, input) => {
+      params = input
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Inspect files.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false
+    })
+    const attempt = {
+      attemptId: 'attempt-1', startedAt: Date.now(), provider: LLMProviders.OpenAI,
+      duty: LLMDuties.ReAct, transport: 'http' as const, outcome: 'started',
+      elapsedMs: 0, inferenceTimeoutMs: 120_000, streamIdleTimeoutMs: 30_000,
+      lastEvent: 'dispatched'
+    }
+    const startedAt = Date.now()
+    try {
+      expect(params.retryInterruptedResponse).toBe(true)
+      params.onToken?.('Unfinished draft')
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        await params.onConnectionRetry?.({
+          attempt, maxRetries: 5, delayMs: (attempt - 1) * 5_000,
+          failureMessage: 'My connection to OpenAI stopped responding.'
+        })
+        expect(coreMocks.emitAnswerToChatClients).toHaveBeenCalledWith(expect.objectContaining({
+          answer: expect.stringContaining(attempt === 1
+            ? 'My connection to OpenAI stopped responding. I am reconnecting and retrying (1/5).'
+            : `My connection to OpenAI stopped responding. I will reconnect and retry (${attempt}/5) in ${(attempt - 1) * 5} seconds.`),
+          historyMode: 'system_widget'
+        }))
+      }
+      expect(coreMocks.emitToChatClients).toHaveBeenCalledWith('llm-token', expect.objectContaining({
+        token: '', reset: true
+      }), { sessionId: expect.any(String) })
+      params.onAttempt?.(attempt)
+      params.onStreamEvent?.({ type: 'tool-input-start' })
+      params.onAttempt?.({ ...attempt, outcome: 'failed', failureKind: CompletionFailureKind.Timeout })
+      expect(statuses().at(-1)).toMatchObject({
+        state: ModelResponseState.Retrying, retryReason: CompletionFailureKind.Timeout
+      })
+      await vi.advanceTimersByTimeAsync(1_000)
+      params.onAttempt?.({ ...attempt, attemptId: 'attempt-2', startedAt: Date.now() })
+      expect(statuses().at(-1)).toMatchObject({
+        state: ModelResponseState.Waiting, startedAt, attempt: 2,
+        deadlineAt: Date.now() + AGENT_MODEL_RESPONSE_TIMEOUT_MS,
+        retryReason: CompletionFailureKind.Timeout, lastActivityAt: null
+      })
+      params.onStreamEvent?.({ type: 'stream-open' })
+      expect(statuses().at(-1)?.state).toBe(ModelResponseState.Connected)
+      expect(statuses().at(-1)?.lastActivityAt).toBe(Date.now())
+    } finally {
+      finish({ output: 'Done.' })
+      await pending
+    }
+  })
+
+  it.each(['text', 'reasoning', 'tool-input'])(
+    'warns only when %s progress stops, independently of transport heartbeats',
+    async (output) => {
+      let params!: CompletionParams
+      let finish!: (result: { output: string }) => void
+      coreMocks.prompt.mockImplementationOnce((_messages, input) => {
+        params = input
+
+        return new Promise((resolve) => {
+          finish = resolve
+        })
+      })
+      const duty = new ReActLLMDuty({ input: 'Inspect the files.' })
+      Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+      const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+        isRecoveryAttempt: false
+      })
+
+      try {
+        for (let chunk = 0; chunk < 4; chunk += 1) {
+          await vi.advanceTimersByTimeAsync(15_000)
+          if (output === 'text') {
+            params.onToken?.('Generated content.')
+          } else if (output === 'reasoning') {
+            params.onReasoningToken?.('Checking the files.')
+          } else {
+            params.onStreamEvent?.({ type: 'tool-input-delta' })
+          }
+        }
+
+        expect(LogHelper.warning).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(AGENT_TOOL_CALL_WAIT_NOTICE_DELAY_MS - 1)
+        params.onToken?.('')
+        params.onStreamEvent?.({ type: 'transport-activity', transport: 'http' })
+        expect(LogHelper.warning).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        expect(LogHelper.warning).toHaveBeenCalledWith(
+          'callAgentModel: no model progress for 20000ms'
+        )
+        await vi.advanceTimersByTimeAsync(
+          AGENT_TOOL_CALL_DIAGNOSIS_DELAY_MS - AGENT_TOOL_CALL_WAIT_NOTICE_DELAY_MS
+        )
+        expect(LogHelper.warning).toHaveBeenCalledWith(
+          expect.stringContaining('Model progress stalled')
+        )
+
+        params.onToken?.('Done.')
+        params.onStreamEvent?.({ type: 'finish' })
+        vi.mocked(LogHelper.warning).mockClear()
+        await vi.advanceTimersByTimeAsync(AGENT_TOOL_CALL_DIAGNOSIS_DELAY_MS)
+        expect(LogHelper.warning).not.toHaveBeenCalled()
+      } finally {
+        finish({ output: 'Done.' })
+        await pending
+      }
+
+      expect(vi.getTimerCount()).toBe(0)
+    }
+  )
+
+  it.each(['text', 'reasoning', 'tool-input', 'review', 'compaction'])(
+    'allows productive %s beyond the initial response deadline', async (output) => {
+      let params!: CompletionParams
+      let finish!: (result: { output: string }) => void
+      coreMocks.prompt.mockImplementationOnce((_messages, input) => {
+        params = input
+        return new Promise((resolve) => {
+          finish = resolve
+        })
+      })
+      const duty = new ReActLLMDuty({ input: 'Build the deliverable.' })
+      Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+      const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+        isRecoveryAttempt: false,
+        isCompletionReview: output === 'review'
+      })
+
+      try {
+        for (
+          let elapsed = 0;
+          elapsed < AGENT_MODEL_RESPONSE_TIMEOUT_MS + 60_000;
+          elapsed += 20_000
+        ) {
+          await vi.advanceTimersByTimeAsync(20_000)
+          if (output === 'compaction') {
+            if (elapsed === 60_000) {
+              params.onStreamEvent?.({ type: 'compaction-start' })
+            } else if (elapsed === 140_000) {
+              params.onStreamEvent?.({ type: 'compaction-end' })
+            }
+          } else if (output === 'tool-input') {
+            params.onStreamEvent?.({ type: 'tool-input-delta' })
+          } else if (output === 'reasoning') {
+            params.onReasoningToken?.('Planning the next step.')
+          } else {
+            params.onToken?.('Generated content.')
+          }
+        }
+
+        expect(params.cancellationSignal?.aborted).toBe(false)
+        expect(coreMocks.prompt).toHaveBeenCalledOnce()
+        if (output === 'review') {
+          expect(coreMocks.emitAnswerToChatClients).not.toHaveBeenCalled()
+        }
+      } finally {
+        finish({ output: 'Done.' })
+        await pending
+      }
+      expect(vi.getTimerCount()).toBe(0)
+    }
+  )
+
+  it('caps productive generation and ignores output after cancellation', async () => {
+    let params!: CompletionParams
+    let finish!: (result: { output: string }) => void
+    coreMocks.prompt.mockImplementationOnce((_messages, input: CompletionParams) => {
+      params = input
+      return new Promise((resolve, reject) => {
+        finish = resolve
+        input.cancellationSignal?.addEventListener('abort', () => {
+          reject(input.cancellationSignal?.reason)
+        }, { once: true })
+      })
+    })
+    const duty = new ReActLLMDuty({ input: 'Build the deliverable.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const pending = duty['callAgentModel']([], 'Follow the request.', [], {
+      isRecoveryAttempt: false
+    }).then(() => null, (error) => error)
+
+    for (
+      let elapsed = 0;
+      elapsed < AGENT_MODEL_RESPONSE_MAX_DURATION_MS;
+      elapsed += 20_000
+    ) {
+      params.onToken?.('Generated content.')
+      await vi.advanceTimersByTimeAsync(20_000)
+    }
+
+    expect(await pending).toBeInstanceOf(AgentModelResponseTimeoutError)
+    const count = coreMocks.emitAnswerToChatClients.mock.calls.length
+    params.onToken?.('Late output')
+    params.onReasoningToken?.('Late reasoning')
+    params.onStreamEvent?.({ type: 'transport-activity' })
+    finish({ output: 'Late result' })
+    expect(coreMocks.emitAnswerToChatClients).toHaveBeenCalledTimes(count)
+    expect(coreMocks.prompt).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['reasoning', 'text', 'tool input'])('continues through growing context after a %s stall and completes review', async (output) => {
+    vi.spyOn(LogHelper, 'timeEnd').mockImplementation(() => {})
+    vi.spyOn(CONFIG_STATE.getModelSettingsState(), 'getSettings').mockReturnValue({
+      reasoning: 'high', speed: 'fast'
+    })
+    const attempts: { params: CompletionParams, prompt: string }[] = []
+    const sourceCount = 10
+    const stalledAttempts = 1
+    let requestedSources = 0
+    const runChatCompletion = vi.fn((history, params: CompletionParams) => {
+      attempts.push({ params, prompt: JSON.stringify(history) })
+      if (attempts.length <= stalledAttempts) {
+        if (output === 'reasoning') {
+          params.onStreamEvent?.({ type: 'reasoning-start' })
+          params.onReasoningToken?.('Checking saved evidence.')
+          params.onStreamEvent?.({ type: 'reasoning-end' })
+        } else if (output === 'text') {
+          params.onToken?.('Unfinished receipt draft.')
+        } else {
+          params.onStreamEvent?.({ type: 'tool-input-delta' })
+          params.onToolCall?.({
+            id: 'unfinished', type: 'function',
+            function: { name: CALLABLE_TOOL_NAME, arguments: '{' }
+          })
+        }
+
+        return new Promise((_resolve, reject) => {
+          params.signal?.addEventListener('abort', () => reject(params.signal?.reason), { once: true })
+        })
+      }
+
+      const content = params.usagePurpose === InferencePurpose.ContextCompaction
+        ? 'The saved receipt is release-42. Completed source lookups are verified; report the verified receipt.'
+        : params.toolChoice === 'none'
+          ? JSON.stringify({ status: 'complete', reason: 'The saved receipt is reported.' })
+          : 'The saved receipt is release-42.'
+      params.onToken?.(content)
+      params.onStreamEvent?.({ type: 'finish' })
+      const inspectSource = params.usagePurpose !== InferencePurpose.ContextCompaction &&
+        params.toolChoice !== 'none' && requestedSources < sourceCount
+      if (inspectSource) {
+        requestedSources += 1
+      }
+      return Promise.resolve({ data: { choices: [{
+        message: {
+          content,
+          ...(inspectSource ? { tool_calls: [
+            toolCall(`inspect-${requestedSources}`, CALLABLE_TOOL_NAME, { query: `source-${requestedSources}` })
+          ] } : {})
+        },
+        finish_reason: 'stop'
+      }] } })
+    })
+    coreMocks.prompt.mockImplementation((history, params) => runCompletionAttempt(
+      { modelName: 'test-model', runChatCompletion }, LLMProviders.OpenAI, history,
+      { ...params, data: params.data ?? null, remoteProviderErrorRetries: params.remoteProviderErrorRetries ?? 3 } as PreparedCompletionParams,
+      'recovery-test', (retryParams) => coreMocks.prompt(history, retryParams), vi.fn()
+    ))
+    const transcript: AgentToolTranscriptMessage[] = [
+      { role: 'user', content: 'Report the saved receipt.' }
+    ]
+    for (let index = 0; index < 24; index += 1) {
+      transcript.push(
+        { role: 'assistant', content: '', toolCalls: [toolCall(`history-${index}`, CALLABLE_TOOL_NAME, { query: `source-${index}` })] },
+        { role: 'tool', toolCallId: `history-${index}`, toolName: CALLABLE_TOOL_NAME, content: `Historical evidence ${index}: ${'details '.repeat(300)}` }
+      )
+    }
+    transcript.push(
+      { role: 'assistant', content: '', toolCalls: [toolCall('saved', CALLABLE_TOOL_NAME, { query: 'release' })] },
+      { role: 'tool', toolCallId: 'saved', toolName: CALLABLE_TOOL_NAME, content: 'Receipt saved: release-42.' }
+    )
+    const executionHistory = [{
+      function: callable.qualifiedName, status: 'success', observation: 'Receipt saved: release-42.'
+    }]
+    const duty = new ReActLLMDuty({ input: 'Report the saved receipt.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const executeFunction = vi.fn(async (_callable, toolInput) => ({
+      execution: {
+        function: callable.qualifiedName, status: 'success',
+        observation: `Verified source: ${'x'.repeat(30_000)}`,
+        requestedToolInput: JSON.stringify(toolInput)
+      }
+    }))
+    const pending = runAgentLoopWithCompletionReview({
+      transcript, catalog: createCatalog(), initialExecutionHistory: executionHistory,
+      executeFunction, loadAgentSkill: async () => null,
+      callModel: (messages, tools, options, state) => duty['callAgentModel'](
+        messages, 'Follow the request.', tools, options, {
+          originalInput: 'Report the saved receipt.',
+          trackedSteps: state.trackedSteps, executionHistory: state.executionHistory,
+          loadedToolkitIds: [], activeSkillId: null
+        }
+      )
+    })
+    await vi.advanceTimersByTimeAsync(30_001)
+    const result = await pending
+
+    expect(result.intent).toBe('answer')
+    expect(result.answer).toContain('release-42')
+    const summaries = attempts.filter(({ params }) => params.usagePurpose === InferencePurpose.ContextCompaction)
+    expect(summaries).toHaveLength(0)
+    expect(attempts).toHaveLength(sourceCount + stalledAttempts + 2)
+    expect(attempts[stalledAttempts]?.params).toMatchObject({
+      responseTransport: 'http', reasoningEffort: 'high', maxRetries: 0,
+      remoteProviderErrorRetries: 0, connectionErrorRetries: 0, disableContextCompaction: true
+    })
+    expect(attempts[stalledAttempts]!.prompt.length).toBeLessThan(attempts[stalledAttempts - 1]!.prompt.length)
+    expect(attempts[stalledAttempts]!.prompt).toContain('release-42')
+    expect(attempts[stalledAttempts]!.prompt).not.toContain('Unfinished receipt draft.')
+    expect(attempts[stalledAttempts]!.prompt).not.toContain('"id":"unfinished"')
+    expect(executeFunction).toHaveBeenCalledTimes(sourceCount)
+    expect(result.executionHistory).toHaveLength(sourceCount + 1)
+    expect(result.executionHistory[0]).toEqual(executionHistory[0])
+    const followupAttempts = attempts.slice(stalledAttempts + 1).filter(({ params }) =>
+      params.usagePurpose !== InferencePurpose.ContextCompaction
+    )
+    expect(attempts[0]?.params.responseTransport).toBeUndefined()
+    expect(followupAttempts.map(({ params }) => params.responseTransport)).toEqual(
+      followupAttempts.map(() => 'http')
+    )
+    expect(followupAttempts.some(({ prompt }) => prompt.length > attempts[0]!.prompt.length)).toBe(true)
+    expect(attempts.slice(0, stalledAttempts).every(({ params }) => params.signal?.aborted)).toBe(true)
+    const emitted = coreMocks.emitToChatClients.mock.calls
+      .filter(([event]) => event === 'llm-token')
+      .map(([, payload]) => payload)
+    if (output === 'text') {
+      const draft = emitted.find((payload) => payload.token === 'Unfinished receipt draft.')
+
+      expect(draft).toBeDefined()
+      expect(emitted).toContainEqual(expect.objectContaining({
+        token: '', generationId: draft.generationId, reset: true
+      }))
+    }
+    const count = coreMocks.emitToChatClients.mock.calls.length
+    attempts[0]!.params.onToken?.('Late discarded output.')
+    expect(coreMocks.emitToChatClients).toHaveBeenCalledTimes(count)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['timeout', 'empty'])('bounds %s recovery while saving progress without another inference', async (firstResponse) => {
+    vi.spyOn(LogHelper, 'timeEnd').mockImplementation(() => {})
+    const attempts: CompletionParams[] = []
+    const runChatCompletion = vi.fn((_history, params: CompletionParams) => {
+      attempts.push(params)
+      params.onStreamEvent?.({ type: 'stream-open' })
+      params.onStreamEvent?.({ type: 'response-metadata' })
+      if (attempts.length === 1 && firstResponse === 'empty') {
+        params.onStreamEvent?.({ type: 'finish' })
+        return Promise.resolve({ data: {
+          choices: [{ message: { content: '' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 0, completion_tokens: 0 }
+        } })
+      }
+      if (attempts.length === 2) {
+        params.onStreamEvent?.({ type: 'reasoning-start' })
+      }
+      return new Promise(() => {})
+    })
+    coreMocks.prompt.mockImplementation((history, params) => runCompletionAttempt(
+      { modelName: 'test-model', runChatCompletion }, LLMProviders.OpenAI, history,
+      { ...params, data: params.data ?? null, remoteProviderErrorRetries: 0 } as PreparedCompletionParams,
+      'deadline-test', (retryParams) => coreMocks.prompt(history, retryParams), vi.fn()
+    ))
+    const duty = new ReActLLMDuty({ input: 'Verify the saved results.' })
+    Object.assign(duty, { writeAgentPromptLog: vi.fn() })
+    const priorExecution = {
+      function: 'example.verify', status: 'success', observation: 'Verified the first result.'
+    }
+    const trackedSteps = [{ label: 'Publish verified results', status: 'in_progress' as const }]
+    const pending = runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Verify the saved results.' }],
+      catalog: createCatalog(), initialExecutionHistory: [priorExecution],
+      initialTrackedSteps: trackedSteps,
+      callModel: (messages, tools, options, checkpoint) => duty['callAgentModel'](
+        messages, 'Follow the request.', tools, options, checkpoint
+      ),
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    await vi.advanceTimersByTimeAsync(firstResponse === 'timeout'
+      ? AGENT_MODEL_RESPONSE_TIMEOUT_MS + 1
+      : 120_001)
+    expect(attempts).toHaveLength(firstResponse === 'timeout' ? 1 : 2)
+    expect(attempts[0]?.signal?.aborted).toBe(firstResponse === 'timeout')
+    if (firstResponse === 'empty') {
+      expect(attempts[1]?.signal?.aborted).toBe(false)
+      // Empty-output recovery has its own bounded wait for actual generation.
+      expect(statuses().at(-1)?.deadlineAt).toBeGreaterThan(
+        statuses()[0]!.startedAt + AGENT_MODEL_RESPONSE_TIMEOUT_MS
+      )
+    }
+    await vi.advanceTimersByTimeAsync(AGENT_MODEL_RESPONSE_MAX_DURATION_MS + 1_000)
+    const result = await pending
+    expect(attempts.at(-1)?.signal?.aborted).toBe(true)
+    expect(result.intent).toBe('error')
+    expect(result.answer).toContain('exceeded its time limit')
+    expect(result.answer).toContain('Publish verified results')
+    expect(result.answer).not.toContain('May I continue')
+    expect(result.executionHistory).toEqual([priorExecution])
+    expect(result.trackedSteps).toEqual(trackedSteps)
+    expect(statuses().at(-1)?.state).toBe(ModelResponseState.Completed)
+    const inferenceCount = coreMocks.prompt.mock.calls.length
+    await duty['prepareContinuation'](result.transcript, {
+      originalInput: 'Verify the saved results.',
+      trackedSteps,
+      executionHistory: [priorExecution],
+      loadedToolkitIds: [],
+      activeSkillId: null
+    })
+    expect(coreMocks.prompt).toHaveBeenCalledTimes(inferenceCount)
+    expect(duty['responseTraceCollector'].snapshot({}).inferences?.at(-1)?.failureKind).toBe(CompletionFailureKind.Timeout)
+  })
+
+  it.each([
+    { phase: 'review', status: 'in_progress' as const },
+    { phase: 'review', status: 'completed' as const },
+    { phase: 'finalization', status: 'in_progress' as const },
+    { phase: 'finalization', status: 'completed' as const }
+  ])('retains task state without restarting exhausted recovery (%j)', async ({ phase, status }) => {
+    const trackedSteps = [{
+      label: 'Verify the deliverable', status,
+      details: 'Saved artifact /tmp/verified-result.pdf; its contents match the requested export.'
+    }]
+    const callModel = vi.fn(async (_messages, _tools, options) => {
+      if (!options.isCompletionReview && !options.isFinalizationAttempt) {
+        return { textContent: 'Proposed result.' }
+      }
+      throw new AgentModelResponseTimeoutError()
+    })
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Verify the deliverable.' }],
+      catalog: createCatalog(), initialTrackedSteps: trackedSteps, callModel,
+      ...(phase === 'finalization' ? { maxIterations: 0, finishingIterations: 0 } : {}),
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    expect(result.intent).not.toBe('answer')
+    if (phase === 'review') {
+      expect(result.answer).toBe('Proposed result.')
+    } else {
+      expect(result.answer).toContain('exceeded its time limit')
+      if (status === 'completed') {
+        expect(result.answer).toContain('Reported completed work:\n- Verify the deliverable')
+        expect(result.answer).toContain(trackedSteps[0]!.details)
+        expect(result.answer).not.toContain('The task is incomplete')
+      }
+    }
+    expect(result.trackedSteps).toEqual(trackedSteps)
+    expect(callModel).toHaveBeenCalledTimes(phase === 'review' ? 2 : 1)
+  })
+})
+
+describe('plan state', () => {
+  const collection = {
+    scope: 'Requested documents from the authoritative list', enumeration: 'completed' as const,
+    evidence: 'All pages inspected. Range A has two documents; range B is empty.', cursor: '',
+    items: [
+      { id: 'A', status: 'completed' as const, details: 'Verified /tmp/A.pdf against document A' },
+      { id: 'B', status: 'pending' as const }
+    ]
+  }
+  const plan = [{ label: 'Retrieve documents', status: 'in_progress' as const, collection }]
+
+  it('preserves step order and completed outcomes across partial and reordered updates', () => {
+    const previous = [
+      {
+        label: 'Find video files',
+        status: 'completed' as const,
+        details: 'The full inventory is saved.'
+      },
+      { label: 'Group extensions', status: 'in_progress' as const }
+    ]
+    const updated = parseAgentPlan(JSON.stringify({
+      steps: [{ label: 'Group extensions', status: 'completed' }]
+    }), previous)
+
+    expect(updated).toEqual([
+      previous[0],
+      { label: 'Group extensions', status: 'completed' }
+    ])
+    expect(isAgentPlanComplete(updated!)).toBe(true)
+    expect(previous[1]?.status).toBe('in_progress')
+
+    const extended = parseAgentPlan(JSON.stringify({
+      steps: [
+        { label: 'Show examples', status: 'pending' },
+        updated![1],
+        { label: 'Find video files', status: 'completed' }
+      ]
+    }), updated!)
+
+    expect(extended).toEqual([
+      ...updated!,
+      { label: 'Show examples', status: 'pending' }
+    ])
+    expect(isAgentPlanComplete(extended!)).toBe(false)
+    expect(parseAgentPlan(JSON.stringify({
+      steps: [updated![1], updated![1]]
+    }), updated!)).toBeNull()
+  })
+
+  it('retains omitted collection ledgers when another step is added or completed', () => {
+    const updated = parseAgentPlan(JSON.stringify({
+      steps: [{ label: 'Summarize documents', status: 'completed' }]
+    }), plan)
+
+    expect(updated).toEqual([
+      ...plan,
+      { label: 'Summarize documents', status: 'completed' }
+    ])
+    expect(updated?.[0]?.collection).not.toBe(collection)
+    expect(isAgentPlanComplete(updated!)).toBe(false)
+  })
+
+  it('merges item deltas and preserves coverage and verified outcomes across plan updates', () => {
+    const updated = parseAgentPlan(JSON.stringify({ steps: [{ ...plan[0],
+      status: 'completed', collection: { ...collection, items: [
+        { id: 'B', status: 'completed', details: 'Verified /tmp/B.pdf against document B' }
+      ] }
+    }] }), plan)
+    expect(updated?.[0]?.collection?.items.map((item) => item.id)).toEqual(['A', 'B'])
+    expect(updated?.[0]?.collection?.items[0]).toEqual(collection.items[0])
+    expect(isAgentPlanComplete(updated!)).toBe(true)
+    expect(parseAgentPlan(JSON.stringify({ steps: [{ label: 'Retrieve documents', status: 'completed' }] }), updated!)).toEqual(updated)
+    expect(plan[0]?.collection.items[1]?.status).toBe('pending')
+    expect(parseAgentPlan(JSON.stringify({ steps: [{ ...plan[0], collection: {
+      ...collection, items: [{ id: 'A', status: 'pending' }]
+    } }] }), plan)).toBeNull()
+    expect(parseAgentPlan(JSON.stringify({ steps: [{ ...plan[0], collection: {
+      ...collection, items: [{ id: 'A', status: 'pending', details: 'Source version changed; the saved copy is outdated.' }]
+    } }] }), plan)?.[0]?.collection?.items[0]?.status).toBe('pending')
+  })
+
+  it('rejects premature completion and execution before enumeration', () => {
+    for (const steps of [
+      [{ ...plan[0], status: 'completed' }],
+      [{ ...plan[0], collection: { ...collection, enumeration: 'in_progress', items: [
+        { id: 'B', status: 'in_progress' }
+      ] } }],
+      [{ ...plan[0], collection: { ...collection, items: [
+        { id: 'B', status: 'completed' }
+      ] } }],
+      [{ ...plan[0], collection: { ...collection, items: [collection.items[0], collection.items[0]] } }]
+    ]) {
+      expect(parseAgentPlan(JSON.stringify({ steps }), plan)).toBeNull()
+    }
+  })
+
+  it('keeps an unfinished collection blocked at the limit even if the reviewer says complete', async () => {
+    const steps = [
+      ...plan,
+      { label: 'Activate the installed runtime', status: 'pending' as const }
+    ]
+    const result = await runAgentLoopWithCompletionReview({
+      transcript: [{ role: 'user', content: 'Retrieve the requested documents.' }], catalog: createCatalog(),
+      initialTrackedSteps: steps, maxIterations: 0,
+      callModel: vi.fn()
+        .mockResolvedValueOnce({ textContent: 'All done.' })
+        .mockResolvedValueOnce({ textContent: JSON.stringify({
+          status: 'complete', reason: 'Runtime activation belongs to a separate request.',
+          out_of_scope_steps: ['Activate the installed runtime']
+        }) }),
+      executeFunction: vi.fn(), loadAgentSkill: async () => null
+    })
+    expect(result.intent).toBe('blocked')
+    expect(result.answer).toContain('Retrieve documents')
+    expect(result.trackedSteps).toEqual(steps)
+  })
+})

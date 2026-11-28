@@ -1,0 +1,1913 @@
+import { ComputerUseTextInputMethod, ComputerUseTextInputMode, ComputerUseZoomPurpose } from './types'
+import type { CuaExecutionContext as ToolExecutionContext,
+  CapturedComputerUseState,
+  ComputerUseDriver,
+  ComputerUseDriverFactory,
+  ComputerUseImageTransform,
+  ComputerUseActivityOverlayResolver,
+  ComputerUseInteractionModeResolver,
+  ComputerUseSetOfMarkAnnotation,
+  ComputerUseSetOfMarkModeResolver,
+  CuaToolResult,
+  ManagedComputerUseRuntime,
+  PreferredApplicationsResolver
+} from './types'
+import { setTimeout as delay } from 'node:timers/promises'
+
+import type { ToolRuntimeResult } from '@sdk/tool-runtime-types'
+import { LogHelper } from '@/helpers/log-helper'
+
+import { ComputerUseArtifactStore } from './computer-use-artifact-store'
+import {
+  COMPUTER_USE_FOCUSED_SEQUENCE_NAME,
+  expandComputerUseSequenceSteps,
+  resolveComputerUseSequenceParameters
+} from './action-contract'
+import { ComputerUseApplicationLauncher } from './computer-use-application-launcher'
+import {
+  COMPUTER_USE_ACTIONS,
+  COMPUTER_USE_OBSERVATION_SETTLE_MAX_MS,
+  COMPUTER_USE_ACTION_SEQUENCE_LIMIT,
+  COMPUTER_USE_ACTION_SEQUENCE_NAME,
+  COMPUTER_USE_ACTION_SEQUENCE_PIXEL_CLICK_LIMIT,
+  COMPUTER_USE_APP_QUERY_PARAMETER,
+  COMPUTER_USE_APP_QUERIES_PARAMETER,
+  COMPUTER_USE_CAPTURE_ACTIONS,
+  COMPUTER_USE_CAPTURE_AFTER_PARAMETER,
+  COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE,
+  COMPUTER_USE_COORDINATE_FIELDS,
+  COMPUTER_USE_COPY_ACTIONS,
+  COMPUTER_USE_COPY_SETTLE_MS,
+  COMPUTER_USE_DIALOG_POLL_INTERVAL_MS,
+  COMPUTER_USE_MODEL_OUTPUT_MAX_CHARS,
+  COMPUTER_USE_SEQUENCE_ACTIONS,
+  COMPUTER_USE_SELECT_ALL_KEYS,
+  COMPUTER_USE_SCREEN_CAPTURE_ACTIONS,
+  COMPUTER_USE_VISUAL_STATE_LIMIT,
+  COMPUTER_USE_WINDOW_MAX_ELEMENTS,
+  COMPUTER_USE_WINDOW_MAX_DEPTH,
+  CUA_FOREGROUND_DELIVERY_MODE,
+  CUA_SCREENSHOT_CONTEXT_MISSING_ERROR_CODE,
+  CUA_SESSION_ENDED_ERROR_CODE,
+  CUA_WINDOW_CAPTURE_OCCLUDED_ERROR_CODE
+} from './constants'
+import { mapComputerUseCoordinateToSource } from './computer-use-coordinate-mapper'
+import { ComputerUseResultCompactor } from './computer-use-result-compactor'
+import { ComputerUseRuntimeManager } from './computer-use-runtime-manager'
+import { getComputerUseSetOfMarkKey } from './computer-use-set-of-mark'
+import {
+  resolveComputerUseActivityOverlay,
+  resolveComputerUseInteractionMode,
+  resolveComputerUseSetOfMarkMode,
+  resolvePreferredApplications
+} from './computer-use-settings'
+import { createCuaDriverAdapter } from './cua/cua-driver-adapter'
+import { CuaDesktopSetupPendingError, CuaDesktopSetupState } from './cua/cua-desktop-setup'
+import { asRecord, hasText, parseJsonRecord, hasCuaError, isComputerUseEffectUncertain } from './utils'
+
+type SequenceStep = Record<string, unknown> & {
+  action: string
+  parameters: Record<string, unknown>
+}
+
+const DIALOG_OPENING_ACTIONS = new Set(['click', 'hotkey', 'press_key'])
+const DIALOG_FIELD_PARAMETERS = new Set(['target', 'name', 'role', 'value'])
+const ACT_FOCUS_PARAMETERS = new Set(['x', 'y', 'expect', 'settle_ms'])
+
+function isVisibleWindow(window: Record<string, unknown>): boolean {
+  return window['is_on_screen'] === true && window['minimized'] !== true &&
+    window['on_current_space'] !== false && (window['layer'] === undefined || window['layer'] === 0)
+}
+
+export { COMPUTER_USE_ACTION_NAMES } from './constants'
+export {
+  calculateComputerUseModelImageDimensions,
+  mapComputerUsePointToSource,
+  shouldUseCuaSafeX11Input
+} from './computer-use-coordinate-mapper'
+export type {
+  ComputerUseImageDimensions,
+  ComputerUseImageTransform
+} from './types'
+
+/**
+ * Executes Cua actions in persistent profile runtimes and retains visual artifacts.
+ */
+export class CuaRuntime {
+  private readonly visualTransforms = new Map<string, ComputerUseImageTransform>()
+  private readonly visualStateIds = new Map<string, string>()
+  private readonly artifactStore = new ComputerUseArtifactStore()
+  private readonly applicationLauncher = new ComputerUseApplicationLauncher()
+  private readonly resultCompactor: ComputerUseResultCompactor
+  private readonly runtimeManager: ComputerUseRuntimeManager
+  private readonly setOfMarkModeResolver: ComputerUseSetOfMarkModeResolver
+  private executionTail: Promise<void> = Promise.resolve()
+
+  public constructor(
+    driverFactory: ComputerUseDriverFactory = createCuaDriverAdapter,
+    interactionModeResolver: ComputerUseInteractionModeResolver =
+      resolveComputerUseInteractionMode,
+    preferredApplicationsResolver: PreferredApplicationsResolver =
+      resolvePreferredApplications,
+    activityOverlayResolver: ComputerUseActivityOverlayResolver =
+      resolveComputerUseActivityOverlay,
+    setOfMarkModeResolver: ComputerUseSetOfMarkModeResolver =
+      resolveComputerUseSetOfMarkMode
+  ) {
+    this.setOfMarkModeResolver = setOfMarkModeResolver
+    this.resultCompactor = new ComputerUseResultCompactor(
+      preferredApplicationsResolver
+    )
+    this.runtimeManager = new ComputerUseRuntimeManager(
+      driverFactory,
+      interactionModeResolver,
+      activityOverlayResolver,
+      this.artifactStore
+    )
+  }
+
+  public async execute(
+    input: ToolExecutionContext
+  ): Promise<ToolRuntimeResult> {
+    const action = input.functionName
+    if (!COMPUTER_USE_ACTIONS.has(action)) {
+      return this.failure('The requested computer-use action is not supported.')
+    }
+
+    // Desktop actions share one cursor and focus, so profile-scoped driver
+    // state must still execute serially on a shared physical computer.
+    const execution = this.executionTail.then(async () => {
+      try {
+        return await this.executeAction(input, action, input.parameters)
+      } catch (error) {
+        return this.executionFailure(error)
+      } finally {
+        // Keep the cursor through a batch, then hide it even on failure or when
+        // the owner stopped the agent while native input was completing.
+        await this.runtimeManager.finishExecution(input.profileName)
+      }
+    })
+    this.executionTail = execution.then(
+      () => undefined,
+      () => undefined
+    )
+    return execution
+  }
+
+  public async dispose(): Promise<void> {
+    await this.executionTail
+    this.visualTransforms.clear()
+    this.visualStateIds.clear()
+    await this.runtimeManager.dispose()
+  }
+
+  private async executeAction(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>
+  ): Promise<ToolRuntimeResult> {
+    if (input.signal?.aborted) return this.failure('Computer-use execution canceled before this action.')
+    if (action === 'observe') {
+      return this.observeFrontmostWindow(input)
+    }
+    if (action === COMPUTER_USE_ACTION_SEQUENCE_NAME) {
+      return this.executeActionSequence(input, parameters)
+    }
+    if (action === COMPUTER_USE_FOCUSED_SEQUENCE_NAME) {
+      const target = asRecord(parameters['target'])
+      const focus = asRecord(parameters['focus'])
+      const steps = parameters['steps'] ?? []
+      if (!target || !Array.isArray(steps) || (parameters['focus'] != null &&
+          (!focus || !Number.isFinite(focus['x']) || !Number.isFinite(focus['y']) ||
+            Object.keys(focus).some((key) => !ACT_FOCUS_PARAMETERS.has(key)) ||
+            (focus['expect'] !== undefined && !hasText(focus['expect']))))) {
+        return this.failure('act requires an exact shared target and at most one focus={x,y}. No input was sent.')
+      }
+      for (const value of steps) {
+        const stepParameters = asRecord(asRecord(value)?.['parameters'])
+        if (!stepParameters || stepParameters['x'] != null || stepParameters['y'] != null ||
+            resolveComputerUseSequenceParameters(stepParameters, target) === stepParameters) {
+          return this.failure('act steps use the shared target and semantic controls or keys. Put pixels only in focus={x,y}. No input was sent.')
+        }
+      }
+
+      return this.executeActionSequence(input, {
+        ...parameters,
+        steps: expandComputerUseSequenceSteps(steps, focus)
+      })
+    }
+    if (action === 'copy_text') return this.copyText(input, parameters)
+
+    input.onProgress?.({
+      source: 'log',
+      message: `Running computer-use action ${action}.`
+    })
+
+    const startedAt = performance.now()
+    const timings: Record<string, number> = {}
+    try {
+      const captureOption = parameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER]
+      const activatesWindow = action === 'bring_to_front'
+      const hasExactWindow = activatesWindow &&
+        Number.isSafeInteger(parameters['pid']) && Number(parameters['pid']) > 0 &&
+        Number.isSafeInteger(parameters['window_id']) && Number(parameters['window_id']) > 0
+      // Explicit activation already changes focus. Capture the exact window
+      // while it is available, unless the caller only needs to raise it.
+      const captureActivatedWindow = activatesWindow && (captureOption ?? hasExactWindow) === true
+      if (captureActivatedWindow && !hasExactWindow) {
+        return this.failure('Focusing and capturing requires the exact observed pid and window_id. No input was sent.')
+      }
+
+      const runtime = await this.runtimeManager.get(input)
+      timings['runtime'] = Math.round(performance.now() - startedAt)
+      const recording = runtime.recordingSessionId !== undefined &&
+        runtime.recordingSessionId === input.conversationSessionId
+      const captureAfter = runtime.driver.supportsPostActionCapture !== false && (
+        captureActivatedWindow ||
+        (captureOption ?? true) === true &&
+        COMPUTER_USE_CAPTURE_ACTIONS.has(action)
+      )
+      const driverParameters = { ...parameters }
+      const zoomPurpose = action === 'zoom' ? parameters['purpose'] ?? ComputerUseZoomPurpose.Act : null
+      const desktopZoom = action === 'zoom' && parameters['scope'] === 'desktop'
+      if (action === 'zoom') {
+        if (zoomPurpose !== ComputerUseZoomPurpose.Act && zoomPurpose !== ComputerUseZoomPurpose.Read) {
+          throw new Error('zoom purpose must be act or read.')
+        }
+        delete driverParameters['purpose']
+        delete driverParameters['scope']
+      }
+      delete driverParameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER]
+      const settleMs = this.resolveSettleMs(driverParameters['settle_ms'])
+      delete driverParameters['settle_ms']
+      const isObservation = action === 'get_window_state' || action === 'get_desktop_state'
+      if (settleMs > 0 && !isObservation && !captureAfter) {
+        throw new Error('settle_ms requires an observation or an action with capture_after enabled.')
+      }
+      if (isObservation) {
+        // The model can observe a loading destination once after a bounded wait;
+        // do not infer page readiness from colors, titles or inaccessible trees.
+        if (settleMs > 0) {
+          await delay(settleMs)
+        }
+      }
+      const cursorTarget = asRecord(driverParameters['target'])
+      if (action === 'move_cursor' && (
+        cursorTarget?.['kind'] !== 'desktop' || cursorTarget['display_id'] !== 'primary'
+      )) {
+        throw new Error('move_cursor requires target={kind:"desktop",display_id:"primary"} from a fresh get_desktop_state capture. Cursor overlay controls are host-managed.')
+      }
+      if (action === 'zoom' && (
+        (desktopZoom
+          ? driverParameters['pid'] != null || driverParameters['window_id'] != null
+          : !Number.isInteger(driverParameters['pid']) || !Number.isInteger(driverParameters['window_id'])) ||
+        !['x1', 'x2', 'y1', 'y2'].every((key) => Number.isFinite(driverParameters[key])) ||
+        Number(driverParameters['x1']) < 0 || Number(driverParameters['y1']) < 0 ||
+        Number(driverParameters['x1']) >= Number(driverParameters['x2']) ||
+        Number(driverParameters['y1']) >= Number(driverParameters['y2'])
+      )) {
+        return this.failure('zoom requires scope=desktop without window identifiers, or an exact pid/window_id, and a nonnegative, nonempty rectangle from that target’s latest screenshot.')
+      }
+      if (action === 'zoom') {
+        const transform = this.visualTransforms.get(this.getVisualTransformKey(input, driverParameters))
+        if (!transform || transform.fromZoom || transform.sourceOffset) {
+          // A desktop or previous crop uses different axes. Return the missing
+          // full-window observation, but never reinterpret the requested rectangle.
+          const observation = await this.executeAction(input, desktopZoom ? 'get_desktop_state' : 'get_window_state', desktopZoom ? {} : {
+            pid: driverParameters['pid'], window_id: driverParameters['window_id'], include_screenshot: true
+          })
+          if (!observation.success) return observation
+          const message = `Full-${desktopZoom ? 'desktop' : 'window'} screenshot supplied; select a rectangle in this image. For a desktop image use scope=desktop without pid/window_id; for a window image use its pid/window_id.`
+          return { ...observation, success: false, message,
+            output: { ...observation.output, action: 'zoom', success: false, zoom_applied: false, next_step: message } }
+        }
+      }
+      // Tutorial queries need both handles and capture-bound annotation geometry.
+      if (recording && action === 'get_window_state' &&
+          driverParameters['include_screenshot'] === undefined) {
+        driverParameters['include_screenshot'] = true
+      }
+      if (action === 'list_apps') {
+        // Filters apply to one inventory result on Leon's side.
+        delete driverParameters[COMPUTER_USE_APP_QUERY_PARAMETER]
+        delete driverParameters[COMPUTER_USE_APP_QUERIES_PARAMETER]
+      }
+      const coordinateSafeParameters = this.applyObservationDefaults(
+        action,
+        this.mapCoordinatesToSource(
+          input,
+          action,
+          driverParameters,
+          runtime
+        )
+      )
+      if (zoomPurpose === ComputerUseZoomPurpose.Read || desktopZoom) {
+        const key = this.getVisualTransformKey(input, driverParameters)
+        const crop = await this.artifactStore.createReadingCrop(
+          input, coordinateSafeParameters, this.visualTransforms.get(key)!
+        )
+        // Reading changes the image, not the target. Keep its exact offset so
+        // the next click uses this crop rather than stale full-image pixels.
+        this.rememberVisualState(this.visualTransforms, key, {
+          source: crop.source, model: { width: crop.width, height: crop.height },
+          sourceOffset: crop.sourceOffset
+        })
+        return {
+          success: true,
+          message: 'Zoomed region from the last observed screenshot.',
+          output: {
+            action: 'zoom',
+            result: {
+              purpose: zoomPurpose,
+              screenshot_width: crop.width,
+              screenshot_height: crop.height,
+              coordinate_space: 'attached_model_image',
+              image_kind: 'zoom_crop',
+              coordinate_hint: `Use only this attached crop's pixels: x=0..${crop.width - 1}, y=0..${crop.height - 1}. Pass them directly to input actions, including copy_text. Do not convert to desktop/window coordinates or calculate scale/offset; Leon already maps the crop.`,
+              capture_target: desktopZoom
+                ? { kind: 'desktop', display_id: 'primary' }
+                : { kind: 'window', pid: driverParameters['pid'], window_id: driverParameters['window_id'] },
+              hint: 'Use this crop’s pixels and capture_target for input; Leon translates the crop offset. Do not reuse full-image coordinates. For exact text missing from accessibility, right-click the source and use copy_text on its Copy action before transcription. This is not a fresh capture; observe the full target before another zoom.'
+            },
+            artifacts: crop.artifacts
+          },
+          modelFiles: crop.modelFiles
+        }
+      }
+      const actionParameters = await this.runtimeManager.prepareParameters(
+        runtime,
+        input,
+        action,
+        coordinateSafeParameters
+      )
+      const previousVisualStateId = this.visualStateIds.get(
+        this.getVisualTransformKey(input, actionParameters)
+      )
+      const launchWindowBaseline =
+        action === 'launch_app'
+          ? await this.applicationLauncher.captureWindowBaseline(runtime.driver)
+          : null
+      const driverStartedAt = performance.now()
+      if (action === 'click' && actionParameters['button'] === 'right' &&
+          actionParameters['delivery_mode'] === CUA_FOREGROUND_DELIVERY_MODE) {
+        const target = asRecord(actionParameters['target']) ?? actionParameters
+        if (Number.isInteger(target['pid']) && Number.isInteger(target['window_id'])) {
+          // Foreground input normally restores the previous app, dismissing
+          // context menus before capture. Keep the target in front and
+          // capture after opening the menu.
+          const activation = await this.executeAction(input, 'bring_to_front', {
+            pid: target['pid'], window_id: target['window_id'],
+            [COMPUTER_USE_CAPTURE_AFTER_PARAMETER]: false
+          })
+          if (!activation.success) return activation
+        }
+      }
+      const result = await this.callAction(
+        runtime.driver,
+        input,
+        action,
+        actionParameters
+      ).catch((error: unknown) => {
+        if (COMPUTER_USE_SCREEN_CAPTURE_ACTIONS.has(action)) {
+          this.forgetVisualState(input, actionParameters)
+        }
+        throw error
+      })
+      let structuredResult =
+        parseJsonRecord(result.structuredJson) || parseJsonRecord(result.rawJson)
+      if (hasCuaError(result) && COMPUTER_USE_SCREEN_CAPTURE_ACTIONS.has(action)) {
+        this.forgetVisualState(input, actionParameters)
+      }
+      const launchResolution =
+        action === 'launch_app' && structuredResult && launchWindowBaseline
+          ? await this.applicationLauncher.resolve(
+              runtime.driver,
+              input,
+              actionParameters,
+              structuredResult,
+              launchWindowBaseline
+            )
+          : null
+      if (launchResolution) {
+        structuredResult = launchResolution.result
+      }
+      const structuredFailure = this.resultCompactor.getStructuredFailure(structuredResult)
+      const actionFailed = hasCuaError(result) || structuredFailure !== null
+      if (structuredResult?.['screenshot_frame_valid'] === false) {
+        // Never establish a pixel transform from a frame the backend rejected.
+        result.images = []
+        this.forgetVisualState(input, actionParameters)
+      }
+      timings['driver'] = Math.round(performance.now() - driverStartedAt)
+      const artifactsStartedAt = performance.now()
+      const compactedResult = structuredResult
+        ? this.resultCompactor.compact(input, action, structuredResult)
+        : null
+      const persistedImages = await this.artifactStore.persistImages(
+        input,
+        action,
+        structuredResult,
+        result,
+        this.setOfMarkModeResolver(input)
+      )
+      this.rememberVisualTransform(
+        input,
+        action,
+        actionParameters,
+        persistedImages.transform
+      )
+      this.rememberVisualStateId(
+        input,
+        action,
+        actionParameters,
+        persistedImages.visualStateId
+      )
+      let primaryResult = this.describeModelCoordinateSpace(
+        {
+          ...(compactedResult?.result || {
+            text: this.artifactStore.buildTextPreview(result.text)
+          }),
+          ...(persistedImages.visualStateId
+            ? { visual_state_id: persistedImages.visualStateId }
+            : {})
+        },
+        persistedImages.transform,
+        persistedImages.setOfMark
+      )
+      timings['artifacts'] = Math.round(performance.now() - artifactsStartedAt)
+      const captureStartedAt = performance.now()
+      // A modal may take focus between input and observation. On delivery
+      // failure, observe the desktop instead of reusing the blocked window.
+      const captureParameters = actionFailed
+        ? { scope: 'desktop', session: actionParameters['session'] }
+        : actionParameters
+      // Hide the input overlay before capturing evidence, not just when the
+      // tool returns; its animation otherwise makes unchanged screens differ.
+      const recoverObservation = actionFailed && action === 'get_window_state' && Number(settleMs) > 0
+      if (captureAfter || recoverObservation) await this.runtimeManager.finishExecution(input.profileName)
+      // Wait after delivery, so an asynchronous destination can replace the
+      // source window before capture. Never replay the input while waiting.
+      if (captureAfter && !actionFailed && Number(settleMs) > 0) await delay(Number(settleMs))
+      // A popup can extend beyond its parent window or own a separate surface.
+      const menuAction = action === 'invoke_menu' || (action === 'click' &&
+        (actionParameters['button'] === 'right' || actionParameters['action'] === 'show_menu'))
+      const capture = (targetParameters: Record<string, unknown>): Promise<CapturedComputerUseState | null> =>
+        this.captureStateAfterAction(runtime, input,
+          menuAction ? { scope: 'desktop', session: actionParameters['session'] } : targetParameters, action)
+          .catch((error: unknown) => this.failedCapture(
+            input, menuAction ? { scope: 'desktop' } : targetParameters,
+            COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE,
+            error instanceof Error ? error.message : String(error)
+          ))
+      let capturedState = (captureAfter && !(captureActivatedWindow && actionFailed)) || recoverObservation
+        ? await capture(captureParameters)
+        : null
+      const capturedWindowId = captureParameters['window_id'] ?? asRecord(captureParameters['target'])?.['window_id']
+      if (capturedState?.result['success'] === false && typeof capturedWindowId === 'number' &&
+        action !== 'invoke_menu' && !captureActivatedWindow) {
+        // Saving or closing a dialog can remove the source window. Return its
+        // destination in the same call instead of encouraging a repeated click.
+        const desktopState = await capture({ scope: 'desktop', session: actionParameters['session'] })
+        if (desktopState?.modelFiles.length && desktopState.result['success'] !== false) {
+          const previousTargetError = { ...capturedState.result }
+          // The fallback resolved the observation gap; retain diagnostics
+          // without an obsolete instruction to capture again.
+          delete previousTargetError['recovery']
+          capturedState = {
+            ...desktopState,
+            result: { ...desktopState.result, previous_target_error: previousTargetError }
+          }
+        }
+      }
+      const visualStateUnchanged =
+        previousVisualStateId !== undefined &&
+        capturedState?.visualStateId === previousVisualStateId &&
+        isComputerUseEffectUncertain(primaryResult['effect'])
+      timings['post_action_capture'] = Math.round(performance.now() - captureStartedAt)
+      if (visualStateUnchanged) {
+        primaryResult = { ...primaryResult, effect: 'suspected_noop' }
+      }
+      await this.artifactStore.persistCaptureMetadata(persistedImages, primaryResult)
+      const structuredArtifact =
+        structuredResult && compactedResult?.changed
+          ? await this.artifactStore.persistStructuredResult(
+              input,
+              action,
+              structuredResult
+            )
+          : null
+      const artifacts = structuredArtifact
+        ? [
+            ...persistedImages.artifacts,
+            structuredArtifact,
+            ...(capturedState?.artifacts || [])
+          ]
+        : [
+            ...persistedImages.artifacts,
+            ...(capturedState?.artifacts || [])
+          ]
+      const modelFiles = capturedState?.modelFiles.length
+        ? capturedState.modelFiles
+        : persistedImages.modelFiles
+
+      const failureMessage =
+        (launchResolution && !launchResolution.ready
+          ? 'The application process started, but no usable window became available.'
+          : structuredFailure?.message) ||
+        result.text ||
+        result.errorCode ||
+        'Computer-use action failed.'
+      const succeeded =
+        !actionFailed &&
+        launchResolution?.ready !== false
+      const failureCode = structuredFailure?.code ||
+        launchResolution?.errorCode || result.errorCode
+      if (failureCode === CUA_SCREENSHOT_CONTEXT_MISSING_ERROR_CODE) {
+        // An observation-only image may not establish the driver's input frame.
+        // Discard our matching transform rather than repeatedly submitting it.
+        this.forgetVisualState(input, actionParameters)
+      }
+      if (succeeded && action === 'start_recording') {
+        runtime.recordingSessionId = input.conversationSessionId
+        runtime.releaseRecordingWorker ??= input.retainWorker?.()
+      } else if (succeeded && action === 'stop_recording') {
+        delete runtime.recordingSessionId
+        runtime.releaseRecordingWorker?.()
+        delete runtime.releaseRecordingWorker
+      }
+      const successMessage = visualStateUnchanged
+        ? 'Computer input was delivered, but the captured interface did not change. Treat the intended effect as unverified.'
+        : this.getSuccessMessage(primaryResult)
+      const recovery = capturedState?.result['recovery'] ||
+        this.getActionRecovery(primaryResult, actionParameters, failureCode)
+
+      return {
+        success: succeeded,
+        message: succeeded
+          ? successMessage
+          : failureMessage,
+        output: this.boundWindowObservation({
+          action,
+          ...(!succeeded ? { success: false } : {}),
+          result: primaryResult,
+          ...(recovery ? { recovery } : {}),
+          ...(capturedState ? {
+            post_action_state: capturedState.result,
+            next_step: capturedState.result['success'] === false
+              ? 'Input may have landed, but the post-action observation failed. Follow its recovery diagnostics before another pixel action; do not replay input solely because capture failed.'
+              : 'Inspect the fresh post-action state before continuing. Inspect new windows/dialogs instead of restoring the previous window. For loading destinations observe with settle_ms; reuse current evidence and never replay input solely because capture failed.'
+          } : {}),
+          ...(visualStateUnchanged
+            ? {
+                visual_change: {
+                  status: 'unchanged',
+                  comparison: 'exact_capture'
+                }
+              }
+            : {}),
+          ...(result.text && !compactedResult?.changed && result.text !== primaryResult['summary']
+            ? { summary: this.artifactStore.buildTextPreview(succeeded ? result.text : failureMessage) }
+            : {}),
+          // Canonical JSON already carries the action evidence. A second typed
+          // mirror can crowd the fresh interface out of the bounded preview.
+          ...(result.action && (!hasText(primaryResult['effect']) || !hasText(primaryResult['route']))
+            ? { action_result: result.action } : {}),
+          ...(result.verification
+            // Native verification uses u64 counters. Preserve their precision
+            // as decimal strings so the tool worker can send the evidence.
+            ? { verification: {
+                ...result.verification,
+                elapsedMs: String(result.verification.elapsedMs),
+                samples: String(result.verification.samples),
+                predicates: result.verification.predicates.map((predicate) => ({
+                  ...predicate,
+                  index: String(predicate.index)
+                }))
+              } }
+            : {}),
+          ...(artifacts.length > 0 ? { artifacts } : {}),
+          ...(!succeeded && failureCode
+            ? {
+                error_code: failureCode
+              }
+            : {}),
+          degraded: result.degraded
+        }),
+        ...(modelFiles.length > 0 ? { modelFiles } : {})
+      }
+    } catch (error) {
+      if (COMPUTER_USE_SCREEN_CAPTURE_ACTIONS.has(action)) this.forgetVisualState(input, parameters)
+      return this.executionFailure(error)
+    } finally {
+      // Keep stage timings in diagnostic logs; the agent already tracks total
+      // tool and model latency, including turns interrupted by the owner.
+      LogHelper.debug(`Computer-use ${action} timings (ms): ${JSON.stringify({
+        ...timings, total: Math.round(performance.now() - startedAt)
+      })}`)
+    }
+  }
+
+  /**
+   * Resolve and inspect the current window in one read-only tool operation.
+   */
+  private async observeFrontmostWindow(input: ToolExecutionContext): Promise<ToolRuntimeResult> {
+    const runtime = await this.runtimeManager.get(input)
+    const result = await this.callAction(runtime.driver, input, 'list_windows', {
+      on_screen_only: true
+    })
+    const inventory = parseJsonRecord(result.structuredJson) || parseJsonRecord(result.rawJson)
+    if (hasCuaError(result) || !Array.isArray(inventory?.['windows'])) {
+      return this.failure(result.text || 'Window discovery failed. Use list_windows and inspect an explicit target.')
+    }
+
+    const windows = inventory['windows'].map(asRecord).filter((window) =>
+      window && isVisibleWindow(window) &&
+      Number.isSafeInteger(window['pid']) && Number(window['pid']) > 0 &&
+      Number.isSafeInteger(window['window_id']) && Number(window['window_id']) > 0
+    ) as Record<string, unknown>[]
+    // Array position is not a stacking-order guarantee. Missing or tied z-order
+    // requires explicit discovery; never guess a target or activate an app.
+    if (windows.length === 0 || windows.some((window) => !Number.isSafeInteger(window['z_index']))) {
+      return this.failure('A unique frontmost window could not be established. Use list_windows, then get_window_state with the intended pid/window_id.')
+    }
+    windows.sort((left, right) => Number(right['z_index']) - Number(left['z_index']))
+    const window = windows[0]!
+    if (windows[1]?.['z_index'] === window['z_index']) {
+      return this.failure('Frontmost window order is ambiguous. Use list_windows, then inspect the intended pid/window_id.')
+    }
+
+    const parameters = {
+      pid: window['pid'],
+      window_id: window['window_id'],
+      ...(hasText(input.parameters['query']) ? { query: input.parameters['query'] } : {})
+    }
+    const observation = await this.executeAction({ ...input, parameters }, 'get_window_state', parameters)
+    const state = asRecord(observation.output['result'])
+    const pid = state?.['pid']
+    const windowId = state?.['window_id']
+    if (!observation.success || !Number.isSafeInteger(pid) || Number(pid) <= 0 ||
+        !Number.isSafeInteger(windowId) || Number(windowId) <= 0) {
+      return observation
+    }
+
+    return {
+      ...observation,
+      // Put the explicit target before the potentially long tree so a bounded
+      // preview still tells the model which window owns these coordinates.
+      output: {
+        capture_target: { kind: 'window', pid, window_id: windowId },
+        ...observation.output
+      }
+    }
+  }
+
+  /**
+   * Provides one recovery decision for both individual and batched actions.
+   */
+  private getActionRecovery(
+    result: Record<string, unknown>,
+    parameters: Record<string, unknown>,
+    failureCode?: string
+  ): string | null {
+    if (failureCode === CUA_SESSION_ENDED_ERROR_CODE) {
+      return 'Automatic session recovery failed. Report this technical blocker and preserve completed work; do not ask the owner to restart an unspecified computer-use session.'
+    }
+    const exactWindow = asRecord(asRecord(result['background_input'])?.['exact_window'])
+    if (failureCode === CUA_SCREENSHOT_CONTEXT_MISSING_ERROR_CODE ||
+      exactWindow?.['status'] === 'ax_unresolved') {
+      return 'The window image is observation-only; the driver has no reliable window input frame. Do not repeat a pixel action against this window image. If foreground interaction is permitted, bring the intended window forward, inspect a fresh get_desktop_state screenshot, and use its desktop target and pixels with delivery_mode:"foreground". If activation fails, inspect the current desktop and target the visible task dialog before continuing. Never convert the window image coordinates to desktop coordinates.'
+    }
+    if (failureCode === 'delivery_failed') {
+      return 'Input delivery failed or was partial. Inspect the resulting field before retrying. Target the actual dialog if one is open. For unreliable character entry, use type_text with method=paste and mode=replace on the verified field; do not append another copy or start a shell clipboard helper.'
+    }
+    if (failureCode === 'surface_identity_unproven') {
+      return 'The compositor cannot establish this window\'s pixel geometry. Do not repeat the same window capture or use its reported bounds for clicks. If foreground interaction is permitted, capture get_desktop_state and use its capture_target and attached-image coordinates; semantic window tokens remain a separate option.'
+    }
+    if (failureCode === CUA_WINDOW_CAPTURE_OCCLUDED_ERROR_CODE) {
+      return 'Inspect covering_windows. If Leon or another clearly unrelated window is covering the target and foreground interaction is permitted, use bring_to_front with the exact target pid and window_id. Use its returned frame directly. A task dialog may instead need its own window target or fresh desktop pixels. If foreground input is unavailable, use semantic observation without a screenshot.'
+    }
+    if (failureCode === COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE) {
+      return 'Post-action capture failed. Input may already have landed; obtain a valid observation and verify the intended effect before retrying.'
+    }
+    const escalation = asRecord(result['escalation'])
+    // Unconfirmed background input needs final verification, not a route change.
+    if (
+      escalation &&
+      !(result['effect'] === 'unverifiable' &&
+        escalation['reason'] === 'delivery_failed')
+    ) {
+      return 'Inspect the resulting state first: input may already have landed. If the intended result is absent, follow escalation.recommended with a grounded target instead of repeating the ineffective route. Preserve foreground and owner permission boundaries.'
+    }
+    if (!isComputerUseEffectUncertain(result['effect'])) return null
+    const windowTarget = parameters['window_id'] != null ||
+      asRecord(parameters['target'])?.['kind'] === 'window'
+    return 'Inspect the post-action state before retrying; unverified delivery alone does not mean failure.' +
+      (windowTarget && result['effect'] === 'suspected_noop'
+        ? ' If the intended change is absent and foreground interaction is permitted, expose the target, take a fresh get_desktop_state screenshot, and use a desktop target with that image\'s coordinates. Never reuse window coordinates or element tokens on the desktop. Verify the change before continuing.'
+        : '')
+  }
+
+  private executionFailure(error: unknown): ToolRuntimeResult {
+    if (error instanceof CuaDesktopSetupPendingError) {
+      return {
+        success: false,
+        message: error.message,
+        output: {
+          success: false,
+          error_code: 'computer_use_setup_pending',
+          setup_state: CuaDesktopSetupState.ActivationPending,
+          error: error.message,
+          // Supply setup facts so the LLM can explain the next step naturally.
+          setup: {
+            component: 'GNOME WinRects extension',
+            purpose: 'computer use on Wayland',
+            installed: true,
+            activation_requires: 'a new GNOME desktop session',
+            owner_steps: ['save work', 'log out and back in', 'retry the request'],
+            initial_setup: true
+          },
+          guidance: 'Explain the setup and required owner steps in a friendly message in your own words. Pause computer use until activation is complete.'
+        }
+      }
+    }
+    return this.failure(error instanceof Error ? error.message : String(error))
+  }
+
+  private resolveSettleMs(value: unknown): number {
+    const settleMs = value ?? 0
+    if (!Number.isInteger(settleMs) || Number(settleMs) < 0) {
+      throw new Error('settle_ms must be a nonnegative integer.')
+    }
+
+    // Settlement is a bounded observation delay, not a readiness guarantee.
+    // An oversized request should not discard otherwise valid input.
+    return Math.min(Number(settleMs), COMPUTER_USE_OBSERVATION_SETTLE_MAX_MS)
+  }
+
+  /**
+   * Couples an observed Copy action with clipboard verification, without
+   * clearing the owner's clipboard or silently retrying potentially delivered input.
+   */
+  private async copyText(input: ToolExecutionContext, parameters: Record<string, unknown>): Promise<ToolRuntimeResult> {
+    const action = parameters['action']
+    const actionParameters = asRecord(parameters['parameters'])
+    if (typeof action !== 'string' || !COMPUTER_USE_COPY_ACTIONS.has(action) || !actionParameters ||
+        !Number.isInteger(parameters['pid']) || !Number.isInteger(parameters['window_id'])) {
+      return this.failure('copy_text requires the source pid/window_id and an observed Copy action (click, hotkey or invoke_menu) with its usual parameters.')
+    }
+    const before = await this.executeAction(input, 'clipboard_read', { include_text: true })
+    if (!before.success) return before
+    const delivered = await this.executeAction(input, action, {
+      ...actionParameters, capture_after: true,
+      settle_ms: actionParameters['settle_ms'] ?? COMPUTER_USE_COPY_SETTLE_MS
+    })
+    // Preserve the input failure (for example, out-of-crop coordinates).
+    // A clipboard check cannot diagnose an action that failed to execute.
+    if (input.signal?.aborted || !delivered.success) return delivered
+    const after = await this.executeAction(input, 'clipboard_read', { include_text: true })
+    const previousText = asRecord(before.output['result'])?.['text']
+    const text = asRecord(after.output['result'])?.['text']
+    const changed = after.success && typeof text === 'string' && text.trim().length > 0 && text !== previousText
+    const success = delivered.success && changed
+    // An unchanged clipboard may already contain the desired text, but does
+    // not prove this action copied it. Leave the decision visible to the agent.
+    const message = changed
+      ? 'Clipboard text changed after the Copy attempt. Verify it matches the intended source before using it.'
+      : 'Copy is unverified: the clipboard is unchanged, empty or unreadable. Inspect the returned observation before retrying; do not treat stale text as copied source content.'
+    return {
+      ...delivered, success, message,
+      output: {
+        ...delivered.output, action: 'copy_text', success,
+        input_result: delivered.output['result'],
+        result: { clipboard_changed: changed, input_success: delivered.success,
+          ...(changed ? { text } : {}), message }
+      }
+    }
+  }
+
+  private async executeActionSequence(
+    input: ToolExecutionContext,
+    parameters: Record<string, unknown>
+  ): Promise<ToolRuntimeResult> {
+    const steps = parameters['steps']
+    if (
+      !Array.isArray(steps) ||
+      steps.length === 0 ||
+      steps.length > COMPUTER_USE_ACTION_SEQUENCE_LIMIT
+    ) {
+      return this.failure(
+        `perform_actions requires between 1 and ${COMPUTER_USE_ACTION_SEQUENCE_LIMIT} steps.`
+      )
+    }
+
+    const batchTarget = asRecord(parameters['target'])
+    if (parameters['target'] != null && (!batchTarget || !(
+      (batchTarget['kind'] === 'window' &&
+        Number.isSafeInteger(batchTarget['pid']) && Number(batchTarget['pid']) > 0 &&
+        Number.isSafeInteger(batchTarget['window_id']) && Number(batchTarget['window_id']) > 0) ||
+      (batchTarget['kind'] === 'desktop' && hasText(batchTarget['display_id']))
+    ))) {
+      return this.failure('A batch target must identify an exact observed window or desktop display.')
+    }
+
+    // Reject unsupported actions before setup or input. Their position in a
+    // sequence must not cause an avoidable partial edit.
+    let refreshed = false
+    for (const [index, value] of steps.entries()) {
+      const step = asRecord(value)
+      const rawParameters = asRecord(step?.['parameters'])
+      const stepParameters = rawParameters
+        ? resolveComputerUseSequenceParameters(rawParameters, batchTarget)
+        : null
+      if (typeof step?.['action'] !== 'string' ||
+          !COMPUTER_USE_SEQUENCE_ACTIONS.has(step['action']) ||
+          !stepParameters) {
+        return this.failure(`Step ${index + 1} must use a supported mechanical action with parameters.`)
+      }
+
+      try {
+        this.resolveSettleMs(stepParameters['settle_ms'])
+        const named = hasText(stepParameters['name'])
+        const readsState = named || hasText(step['wait_for'])
+        const target = asRecord(stepParameters['target'])
+        const pid = target?.['pid'] ?? stepParameters['pid']
+        const windowId = target?.['window_id'] ?? stepParameters['window_id']
+        // An override cannot borrow missing identifiers from the shared target.
+        // Validate all overrides before an earlier step can edit another window.
+        if (batchTarget) {
+          const desktop = target?.['kind'] === 'desktop' || stepParameters['scope'] === 'desktop'
+          const complete = desktop
+            ? hasText(target?.['display_id'] ?? stepParameters['display_id'])
+            : Number.isSafeInteger(pid) && Number(pid) > 0 &&
+              Number.isSafeInteger(windowId) && Number(windowId) > 0 &&
+              (!target || target['kind'] === 'window')
+          if (!complete) {
+            throw new Error('A batch step override must identify its complete window or desktop target.')
+          }
+        }
+        if (stepParameters['role'] != null && !named) {
+          throw new Error('A named lookup role requires an exact name.')
+        }
+        if ((readsState || hasText(step['expect']) || step['action'] === 'set_value') &&
+            (!Number.isSafeInteger(pid) || Number(pid) <= 0 ||
+              !Number.isSafeInteger(windowId) || Number(windowId) <= 0 ||
+              (target && target['kind'] !== 'window'))) {
+          throw new Error('Named targets, checks and set_value require an explicit window pid/window_id.')
+        }
+        if ((named || readsState || refreshed) &&
+            (stepParameters['element_token'] != null || stepParameters['x'] != null || stepParameters['y'] != null)) {
+          throw new Error('A fresh named lookup or check invalidates earlier tokens and pixels. Use exact names or focused keyboard input after it.')
+        }
+        if (step['action'] === 'set_value' &&
+            (typeof stepParameters['value'] !== 'string' || (!named && !hasText(stepParameters['element_token'])))) {
+          throw new Error('set_value requires value and a current element_token or exact name.')
+        }
+        refreshed ||= readsState || hasText(step['expect'])
+      } catch (error) {
+        return this.failure(`Step ${index + 1}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    // Reuse one established field through select-all and typing. Repeated
+    // coordinates for that same field must not click again and clear selection.
+    let focusedField: Record<string, unknown> | undefined
+    const normalizedSteps: SequenceStep[] = steps.map((value) => {
+      const step = asRecord(value)!
+      const action = step['action'] as string
+      const parameters = { ...resolveComputerUseSequenceParameters(
+        asRecord(step['parameters'])!, batchTarget
+      ) }
+      const hasPixels = typeof parameters['x'] === 'number' && typeof parameters['y'] === 'number'
+      const sameWindow = focusedField &&
+        this.getVisualTransformKey(input, parameters) === this.getVisualTransformKey(input, focusedField) &&
+        asRecord(parameters['target'])?.['display_id'] === asRecord(focusedField['target'])?.['display_id'] &&
+        parameters['delivery_mode'] === focusedField['delivery_mode']
+      const sameField = sameWindow && focusedField && parameters['x'] === focusedField['x'] &&
+        parameters['y'] === focusedField['y'] &&
+        parameters['element_token'] == null
+      if (action === 'type_text' && hasPixels && sameField) {
+        delete parameters['x']
+        delete parameters['y']
+      } else if (action === 'click' && hasPixels) {
+        focusedField = parameters
+      } else if (!(action === 'hotkey' && sameWindow &&
+          (!hasPixels || sameField) &&
+          JSON.stringify(parameters['keys']) === JSON.stringify(COMPUTER_USE_SELECT_ALL_KEYS))) {
+        // Tab, Enter, scrolling or another target can change focus or layout.
+        focusedField = undefined
+      }
+      return { ...step, action, parameters }
+    })
+    const pixelClickCount = normalizedSteps.filter(({ action, parameters }) =>
+      (action === 'click' || action === 'type_text') &&
+      typeof parameters['x'] === 'number' && typeof parameters['y'] === 'number'
+    ).length
+    if (pixelClickCount > COMPUTER_USE_ACTION_SEQUENCE_PIXEL_CLICK_LIMIT) {
+      return this.failure(
+        'perform_actions accepts at most one pixel-targeted click, including type_text with x/y. No input was sent. For another observed control use a current element_token or exact name; observe again for another pixel target. For one field, batch click, select-all and type_text without repeating coordinates.'
+      )
+    }
+
+    const captureAfter = (parameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER] ?? true) === true
+    if (normalizedSteps.some((step) => step['wait_for_window'] !== undefined)) {
+      return this.executeDialogContinuation(input, batchTarget, normalizedSteps, captureAfter)
+    }
+    const stepResults: Array<Record<string, unknown>> = []
+    const artifacts: Array<Record<string, unknown>> = []
+    let modelFiles: ToolRuntimeResult['modelFiles'] = []
+    let postActionState: unknown
+    let recovery: unknown
+    let nextStep: unknown
+    let failure: ToolRuntimeResult | undefined
+
+    for (const [index, value] of normalizedSteps.entries()) {
+      const step = asRecord(value)!
+      const stepAction = step['action'] as string
+      let stepParameters = asRecord(step['parameters'])!
+      const named = hasText(stepParameters['name'])
+      const settleMs = this.resolveSettleMs(stepParameters['settle_ms'])
+      const expected = step['expect']
+      const isLastStep = index === steps.length - 1
+
+      try {
+        if (hasText(step['wait_for'])) {
+          await this.checkSequenceText(input, stepParameters, step['wait_for'])
+        }
+        if (hasText(stepParameters['name'])) {
+          stepParameters = await this.resolveSequenceTarget(input, stepAction, stepParameters)
+        }
+      } catch (error) {
+        failure = this.executionFailure(error)
+        stepResults.push({ action: stepAction, success: false,
+          result: failure.output, error_code: 'sequence_precondition_failed' })
+        const target = asRecord(stepParameters['target'])
+        const observed = await this.executeAction(input, 'get_window_state', {
+          pid: target?.['pid'] ?? stepParameters['pid'],
+          window_id: target?.['window_id'] ?? stepParameters['window_id']
+        })
+        postActionState = observed.output['result']
+        modelFiles = observed.modelFiles ?? []
+        if (Array.isArray(observed.output['artifacts'])) {
+          artifacts.push(...observed.output['artifacts'])
+        }
+        break
+      }
+
+      const boundedParameters = { ...stepParameters }
+      delete boundedParameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER]
+      // A capture mints new element handles. Preserve the already-grounded
+      // handles of a mechanical sequence until its final action.
+      if (!isLastStep) {
+        boundedParameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER] = false
+      } else if (COMPUTER_USE_CAPTURE_ACTIONS.has(stepAction)) {
+        boundedParameters[COMPUTER_USE_CAPTURE_AFTER_PARAMETER] = captureAfter && !hasText(expected)
+      }
+      // When the sequence owns verification or another input follows, wait
+      // here so the native action does not capture an intermediate frame.
+      const settleInSequence = !isLastStep || hasText(expected)
+      if (settleInSequence) {
+        delete boundedParameters['settle_ms']
+      }
+
+      input.onProgress?.({
+        source: 'log',
+        message: `Running computer-use sequence step ${index + 1} of ${steps.length}.`
+      })
+      const result = await this.executeAction(
+        input,
+        stepAction,
+        boundedParameters
+      )
+      const resultArtifacts = result.output['artifacts']
+      if (Array.isArray(resultArtifacts)) {
+        artifacts.push(
+          ...resultArtifacts.filter(
+            (artifact): artifact is Record<string, unknown> =>
+              asRecord(artifact) !== null
+          )
+        )
+      }
+      if (result.modelFiles?.length) {
+        modelFiles = result.modelFiles
+      }
+      // Preserve final visual evidence for convergence checks across batches.
+      postActionState = result.output['post_action_state']
+      recovery = result.output['recovery']
+      nextStep = result.output['next_step']
+      stepResults.push({
+        action: stepAction,
+        success: result.success,
+        result: result.output['result'] ?? null,
+        ...(named ? {
+            resolved_target: {
+              ...asRecord(stepParameters['target']),
+              pid: asRecord(stepParameters['target'])?.['pid'] ?? stepParameters['pid'],
+              window_id: asRecord(stepParameters['target'])?.['window_id'] ?? stepParameters['window_id'],
+              element_token: stepParameters['element_token']
+            }
+          } : {}),
+        ...(recovery ? { recovery } : {}),
+        ...(result.output['error_code'] ? { error_code: result.output['error_code'] } : {})
+      })
+
+      if (!result.success) {
+        failure = result
+        break
+      }
+
+      if (settleInSequence && settleMs > 0) {
+        await delay(settleMs)
+      }
+
+      if (hasText(expected)) {
+        try {
+          const verification = await this.checkSequenceText(input, stepParameters, expected)
+          stepResults.at(-1)!['verification'] = verification
+        } catch (error) {
+          failure = this.executionFailure(error)
+          stepResults.at(-1)!['success'] = false
+          stepResults.at(-1)!['error_code'] = 'sequence_postcondition_failed'
+          stepResults.at(-1)!['verification'] = failure.output
+        }
+        if ((isLastStep && captureAfter) || failure) {
+          const target = asRecord(stepParameters['target'])
+          const observed = await this.executeAction(input, 'get_window_state', {
+            pid: target?.['pid'] ?? stepParameters['pid'],
+            window_id: target?.['window_id'] ?? stepParameters['window_id']
+          })
+          postActionState = observed.output['result']
+          modelFiles = observed.modelFiles ?? []
+          if (Array.isArray(observed.output['artifacts'])) {
+            artifacts.push(...observed.output['artifacts'])
+          }
+        }
+        if (failure) {
+          break
+        }
+      }
+    }
+
+    return {
+      success: !failure,
+      message: failure
+        ? `Computer-use sequence stopped at step ${stepResults.length}: ${failure.message}`
+        : `Completed ${steps.length} computer-use actions.`,
+      output: this.boundWindowObservation(this.resultCompactor.compactSequenceRecovery({
+        ...(failure ? { success: false } : {}),
+        completed_action_count: stepResults.length - (failure ? 1 : 0),
+        ...(failure?.output['error_code'] ? { error_code: failure.output['error_code'] } : {}),
+        steps: stepResults,
+        ...(recovery ? { recovery } : {}),
+        ...(nextStep ? { next_step: nextStep } : {}),
+        ...(postActionState ? { post_action_state: postActionState } : {}),
+        ...(artifacts.length > 0 ? { artifacts } : {})
+      })),
+      ...(modelFiles.length > 0 ? { modelFiles } : {})
+    }
+  }
+
+  /**
+   * Opens one expected dialog and edits its exact live field. The new window
+   * must belong to the original process and remain frontmost through dispatch.
+   */
+  private async executeDialogContinuation(
+    input: ToolExecutionContext,
+    parent: Record<string, unknown> | null,
+    steps: SequenceStep[],
+    captureAfter: boolean
+  ): Promise<ToolRuntimeResult> {
+    const [open, edit] = steps
+    const title = edit?.['wait_for_window']
+    const field = edit?.parameters
+    const opener = open?.parameters
+    const singleSemanticClick = opener &&
+      (hasText(opener['name']) || hasText(opener['element_token'])) &&
+      (opener['count'] ?? 1) === 1 && (opener['button'] ?? 'left') === 'left'
+    if (steps.length !== 2 || !open || !edit || !parent || parent['kind'] !== 'window' ||
+      !hasText(title) || !DIALOG_OPENING_ACTIONS.has(open.action) || edit.action !== 'set_value' ||
+      !field || !hasText(field['role']) || !hasText(field['name']) || typeof field['value'] !== 'string' ||
+      Object.keys(field).some((key) => !DIALOG_FIELD_PARAMETERS.has(key)) ||
+      !opener || opener['target'] !== parent || field['target'] !== parent ||
+      opener['x'] != null || opener['y'] != null || (open.action === 'click' && !singleSemanticClick) ||
+      steps.some((step) => ['wait_for', 'expect'].some((key) => step[key] !== undefined)) ||
+      open['wait_for_window'] !== undefined) {
+      return this.failure('A dialog continuation requires two steps on one observed window: a single semantic left-click or key action, then set_value with the exact new window title, field name and role. No input was sent.')
+    }
+
+    const list = async (): Promise<Record<string, unknown>[]> => {
+      const { driver } = await this.runtimeManager.get(input)
+      const result = await this.callAction(driver, input, 'list_windows', { on_screen_only: false })
+      const state = parseJsonRecord(result.structuredJson) || parseJsonRecord(result.rawJson)
+      if (hasCuaError(result) || result.degraded || !Array.isArray(state?.['windows'])) {
+        throw new Error('Window identity could not be established.')
+      }
+
+      return state['windows'].map(asRecord).filter((window): window is Record<string, unknown> => window !== null)
+    }
+    const front = (windows: Record<string, unknown>[]): Record<string, unknown> | undefined => {
+      const visible = windows.filter(isVisibleWindow)
+      if (visible.some((window) => !Number.isSafeInteger(window['z_index']))) {
+        return undefined
+      }
+      visible.sort((left, right) => Number(right['z_index']) - Number(left['z_index']))
+      const top = visible[0]
+      const focused = visible.filter((window) => window['focused'] === true)
+      if (focused.length && (focused.length !== 1 || focused[0] !== top)) {
+        return undefined
+      }
+
+      return top?.['z_index'] !== visible[1]?.['z_index'] ? top : undefined
+    }
+    const same = (window: Record<string, unknown> | undefined, target: Record<string, unknown>): boolean =>
+      window?.['pid'] === target['pid'] && window?.['window_id'] === target['window_id']
+    const matchesDialog = (window: Record<string, unknown>): boolean =>
+      window['pid'] === parent['pid'] && window['title'] === title
+    const baseline = await list()
+    if (!same(front(baseline), parent) || baseline.some(matchesDialog)) {
+      return this.failure('The parent is not uniquely frontmost or the expected dialog already exists. No input was sent.')
+    }
+
+    const openParams = hasText(opener['name'])
+      ? await this.resolveSequenceTarget(input, open.action, opener)
+      : opener
+    if (openParams !== opener) {
+      const current = await list()
+      if (!same(front(current), parent) || current.some(matchesDialog)) {
+        return this.failure('The parent lost foreground or the dialog already exists. No input was sent.')
+      }
+    }
+    const opened = await this.executeAction(input, open.action, {
+      ...openParams,
+      capture_after: false,
+      settle_ms: 0
+    })
+    const results: Array<Record<string, unknown>> = [
+      { action: open.action, success: opened.success, result: opened.output['result'] }
+    ]
+    if (!opened.success) {
+      return {
+        ...opened,
+        output: {
+          ...opened.output,
+          completed_action_count: 0,
+          steps: results,
+          recovery: 'The opening action may have landed. Inspect the interface before repeating it.'
+        }
+      }
+    }
+
+    let target: Record<string, unknown> | undefined
+    let edited = false
+    try {
+      const deadline = performance.now() + COMPUTER_USE_OBSERVATION_SETTLE_MAX_MS
+      do {
+        const windows = await list()
+        const foreground = front(windows)
+        const candidates = windows.filter(matchesDialog)
+        if (candidates.length > 1 || !foreground ||
+          (!same(foreground, parent) && (candidates.length !== 1 || foreground !== candidates[0]))) {
+          throw new Error('The foreground changed to an unexpected or ambiguous window.')
+        }
+        if (foreground === candidates[0] && Number.isSafeInteger(foreground['window_id']) && Number(foreground['window_id']) > 0 &&
+          !baseline.some((window) => same(window, foreground))) {
+          target = { kind: 'window', pid: foreground['pid'], window_id: foreground['window_id'] }
+          break
+        }
+        await delay(COMPUTER_USE_DIALOG_POLL_INTERVAL_MS, undefined, { signal: input.signal })
+      } while (performance.now() < deadline)
+      if (!target) {
+        throw new Error('The expected new dialog did not become ready.')
+      }
+
+      const selector = { ...field, target }
+      const element = await this.readSequenceElement(input, edit.action, selector, true)
+      const latest = await list()
+      const matches = latest.filter(matchesDialog)
+      if (!same(front(latest), target) || matches.length !== 1 || !same(matches[0], target)) {
+        throw new Error('The dialog lost foreground or became ambiguous before input.')
+      }
+      if (element['value'] !== field['value']) {
+        const delivery = await this.executeAction(input, edit.action, {
+          target,
+          element_token: element['element_token'],
+          value: field['value'],
+          capture_after: false
+        })
+        edited = true
+        const receipt = { action: edit.action, success: false, resolved_target: target, result: delivery.output['result'] }
+        results.push(receipt)
+        if (!delivery.success) {
+          throw new Error(delivery.message)
+        }
+        const verified = await this.readSequenceElement(input, edit.action, selector, true)
+        if (verified['value'] !== field['value']) {
+          throw new Error('The dialog field value was not verified.')
+        }
+        receipt.success = true
+      }
+    } catch (error) {
+      return {
+        success: false,
+        message: `Dialog continuation stopped. ${this.executionFailure(error).message}`,
+        output: this.boundWindowObservation({
+          success: false, completed_action_count: 1, steps: results,
+          recovery: edited
+            ? 'The edit may have landed. Inspect the dialog before retrying. Do not repeat the opening action.'
+            : 'The opening action was sent once. Inspect the interface before continuing. Do not repeat it automatically.',
+          ...(target ? { resolved_target: target } : {})
+        })
+      }
+    }
+
+    const observation = captureAfter ? await this.executeAction(input, 'get_window_state', {
+      pid: target['pid'], window_id: target['window_id']
+    }) : undefined
+
+    return {
+      success: true,
+      message: 'Opened the expected dialog and verified the field value.',
+      output: this.boundWindowObservation({
+        completed_action_count: results.length, steps: results, verified: true, capture_target: target,
+        ...(observation ? { post_action_state: observation.output['result'], artifacts: observation.output['artifacts'] } : {})
+      }),
+      ...(observation?.modelFiles ? { modelFiles: observation.modelFiles } : {})
+    }
+  }
+
+  /**
+   * Resolves one exact semantic target without reusing a previous snapshot token.
+   */
+  private async resolveSequenceTarget(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    const element = await this.readSequenceElement(input, action, parameters)
+    const resolved: Record<string, unknown> = { ...parameters, element_token: element['element_token'] }
+    delete resolved['name']
+    delete resolved['role']
+    return resolved
+  }
+
+  /**
+   * Reads an exact control from the current native window snapshot.
+   */
+  private async readSequenceElement(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>,
+    matchLabelOnly = false
+  ): Promise<Record<string, unknown>> {
+    const target = asRecord(parameters['target'])
+    const pid = target?.['pid'] ?? parameters['pid']
+    const windowId = target?.['window_id'] ?? parameters['window_id']
+    const runtime = await this.runtimeManager.get(input)
+    const args = await this.runtimeManager.prepareParameters(runtime, input, 'get_window_state', {
+      ...this.applyObservationDefaults('get_window_state', {}),
+      pid, window_id: windowId, query: parameters['name'],
+      tree_format: 'elements', include_screenshot: false
+    })
+    const observed = await this.callAction(runtime.driver, input, 'get_window_state', args)
+    this.forgetVisualState(input, parameters)
+    const state = parseJsonRecord(observed.structuredJson) || parseJsonRecord(observed.rawJson)
+    if (hasCuaError(observed) || !Array.isArray(state?.['elements']) || state['truncated'] === true ||
+        (matchLabelOnly && (observed.degraded || state['elements_complete'] === false)) ||
+        state['pid'] !== pid || state['window_id'] !== windowId) {
+      throw new Error('Fresh named-target observation failed or was incomplete. Observe the exact window before continuing.')
+    }
+    const namedMatches = state['elements'].map(asRecord).filter((element) => element &&
+      (element['label'] === parameters['name'] || !matchLabelOnly && element['value'] === parameters['name']) &&
+      (!hasText(parameters['role']) || element['role'] === parameters['role']))
+    // Structured AX names use AXPress/AXShowMenu; Markdown uses press/show_menu.
+    const requestedAction = String(parameters['action'] ?? 'press').split('_').join('').toLowerCase()
+    const supportsAction = (element: Record<string, unknown> | null): boolean =>
+      Array.isArray(element?.['actions']) && element['actions'].some((value) => {
+        const name = String(value).split('_').join('').toLowerCase()
+        return name === requestedAction || name === `ax${requestedAction}`
+      })
+    // Text labels often repeat a control's name. They cannot satisfy a click;
+    // ambiguity between multiple actionable controls must still stop the batch.
+    const matches = action === 'click' && namedMatches.length > 1
+      ? namedMatches.filter(supportsAction)
+      : namedMatches
+    if (matches.length !== 1 || !hasText(matches[0]?.['element_token']) || matches[0]?.['enabled'] === false) {
+      throw new Error(`Exact named target matched ${matches.length} eligible elements or was disabled. Observe and choose a current token; no input was sent for this step.`)
+    }
+    const element = matches[0]!
+    if (action === 'click' && !supportsAction(element)) {
+      throw new Error('The named element does not advertise the requested click action. Observe and use a grounded alternative.')
+    }
+    return element
+  }
+
+  /**
+   * Reuses native bounded checks without allowing hidden actions or target inheritance.
+   */
+  private async checkSequenceText(
+    input: ToolExecutionContext,
+    parameters: Record<string, unknown>,
+    text: string
+  ): Promise<Record<string, unknown>> {
+    const target = asRecord(parameters['target'])
+    const runtime = await this.runtimeManager.get(input)
+    const pid = target?.['pid'] ?? parameters['pid']
+    const windowId = target?.['window_id'] ?? parameters['window_id']
+    // Native text search can omit editor values derived into display labels.
+    // Inspect the actual AX values before waiting, and once after a timeout.
+    const readText = async (): Promise<Record<string, unknown> | null> => {
+      const observationArgs = await this.runtimeManager.prepareParameters(runtime, input, 'get_window_state', {
+        ...this.applyObservationDefaults('get_window_state', {}),
+        pid, window_id: windowId, tree_format: 'elements', include_screenshot: false
+      })
+      const observed = await this.callAction(runtime.driver, input, 'get_window_state', observationArgs)
+      this.forgetVisualState(input, parameters)
+      const state = parseJsonRecord(observed.structuredJson) || parseJsonRecord(observed.rawJson)
+      if (hasCuaError(observed) || !state || state['pid'] !== pid || state['window_id'] !== windowId ||
+          !Array.isArray(state['elements'])) {
+        return null
+      }
+      const element = state['elements'].map(asRecord).find((element) => element &&
+        ['label', 'value'].some((field) => typeof element[field] === 'string' && element[field].includes(text)))
+      return element ? { ok: true, source: 'native_accessibility',
+        snapshot_id: state['snapshot_id'], element_token: element['element_token'], expected_text: text } : null
+    }
+    const present = await readText()
+    if (present) {
+      return present
+    }
+    const args = await this.runtimeManager.prepareParameters(runtime, input, 'run_steps', {
+      pid, window_id: windowId,
+      foreground_fallback: false,
+      steps: [{ wait_for: { text, timeout_ms: COMPUTER_USE_OBSERVATION_SETTLE_MAX_MS } }]
+    })
+    const checked = await this.callAction(runtime.driver, input, 'run_steps', args)
+    this.forgetVisualState(input, parameters)
+    const result = parseJsonRecord(checked.structuredJson) || parseJsonRecord(checked.rawJson)
+    if (hasCuaError(checked) || result?.['ok'] !== true) {
+      const settled = await readText()
+      if (settled) {
+        return settled
+      }
+      throw new Error(`Expected interface text was not established. Input may already have landed; inspect before retrying. ${checked.text}`)
+    }
+    return result
+  }
+
+  private applyObservationDefaults(
+    action: string,
+    parameters: Record<string, unknown>
+  ): Record<string, unknown> {
+    if (action !== 'get_window_state') {
+      return parameters
+    }
+
+    // Bound the driver walk itself, not just the text sent to the model. Leave
+    // its timeout default to the driver so cold windows get platform grace.
+    // Callers can request deeper observations when a needed control is omitted.
+    // A filtered tree is still a new observation. Return its matching image
+    // by default so the next pixel action never loses its coordinate frame.
+    return {
+      max_elements: COMPUTER_USE_WINDOW_MAX_ELEMENTS,
+      max_depth: COMPUTER_USE_WINDOW_MAX_DEPTH,
+      // Keep full semantic values compact; native element arrays carry enough
+      // geometry to crowd controls out of the model-facing observation budget.
+      tree_format: 'markdown',
+      include_screenshot: true,
+      ...parameters
+    }
+  }
+
+  private async callAction(
+    driver: ComputerUseDriver,
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>
+  ): Promise<CuaToolResult> {
+    input.signal?.throwIfAborted()
+    let result = await this.callDriverAction(driver, action, parameters, input.signal)
+
+    input.signal?.throwIfAborted()
+    if (this.shouldRestoreSession(result)) {
+      input.onProgress?.({
+        source: 'log',
+        message: 'Restoring the computer-use session.'
+      })
+      const session = parameters['session']
+      // Catalog-only actions use Cua's implicit transport session. They can
+      // expire while named-session actions continue, and cannot accept a label.
+      const sessionResult = await driver.callTool(
+        'start_session',
+        JSON.stringify(typeof session === 'string' ? { session } : {})
+      )
+      if (hasCuaError(sessionResult) || this.resultCompactor.getStructuredFailure(
+        parseJsonRecord(sessionResult.structuredJson) || parseJsonRecord(sessionResult.rawJson)
+      )) {
+        return sessionResult
+      }
+      if (typeof session === 'string') {
+        await this.runtimeManager.restoreActivityOverlay(driver, input, session, action)
+      }
+      result = await this.callDriverAction(driver, action, parameters, input.signal)
+    }
+
+    return result
+  }
+
+  /**
+   * Makes pixel-targeted typing honor the same focus contract on every driver.
+   */
+  private async callDriverAction(
+    driver: ComputerUseDriver,
+    action: string,
+    parameters: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<CuaToolResult> {
+    signal?.throwIfAborted()
+    if (action !== 'type_text') {
+      return driver.callTool(action, JSON.stringify(parameters))
+    }
+    const mode = parameters['mode'] ?? ComputerUseTextInputMode.Insert
+    const method = parameters['method'] ?? ComputerUseTextInputMethod.Type
+    if (!Object.values(ComputerUseTextInputMode).includes(mode as ComputerUseTextInputMode)) {
+      throw new Error('type_text mode must be insert or replace.')
+    }
+    if (!Object.values(ComputerUseTextInputMethod).includes(method as ComputerUseTextInputMethod)) {
+      throw new Error('type_text method must be type or paste.')
+    }
+    const hasPixelTarget = typeof parameters['x'] === 'number' && typeof parameters['y'] === 'number'
+    const hasElementTarget = parameters['element_token'] != null
+    const typeParameters = { ...parameters }
+    delete typeParameters['mode']
+    delete typeParameters['method']
+    if (hasPixelTarget || ((mode === ComputerUseTextInputMode.Replace || method === ComputerUseTextInputMethod.Paste) && hasElementTarget)) {
+      // Focus once before selection. Clicking again after select-all would
+      // collapse the selection and append instead of replacing the value.
+      const clickParameters = { ...typeParameters }
+      delete clickParameters['text']
+      // Typing pace must not leak into the focus click's native schema.
+      delete clickParameters['delay_ms']
+      const clickResult = await driver.callTool('click', JSON.stringify(clickParameters))
+      const clickOutput = parseJsonRecord(clickResult.structuredJson) || parseJsonRecord(clickResult.rawJson)
+      if (hasCuaError(clickResult) || this.resultCompactor.getStructuredFailure(clickOutput)) return clickResult
+      for (const key of ['x', 'y', 'element_token', 'from_zoom']) {
+        delete typeParameters[key]
+      }
+    }
+    if (mode === ComputerUseTextInputMode.Replace) {
+      signal?.throwIfAborted()
+      const selectionParameters: Record<string, unknown> = { ...typeParameters, keys: COMPUTER_USE_SELECT_ALL_KEYS }
+      delete selectionParameters['text']
+      delete selectionParameters['delay_ms']
+      const selected = await driver.callTool('hotkey', JSON.stringify(selectionParameters))
+      const selectionOutput = parseJsonRecord(selected.structuredJson) || parseJsonRecord(selected.rawJson)
+      if (hasCuaError(selected) || this.resultCompactor.getStructuredFailure(selectionOutput)) return selected
+    }
+    signal?.throwIfAborted()
+    if (method === ComputerUseTextInputMethod.Paste) {
+      // Cua owns clipboard lifetime, including Wayland selection ownership.
+      // Do not restore immediately: the app may consume the paste asynchronously.
+      const written = await driver.callTool('clipboard_write', JSON.stringify({ text: typeParameters['text'] }))
+      const writtenOutput = parseJsonRecord(written.structuredJson) || parseJsonRecord(written.rawJson)
+      if (hasCuaError(written) || this.resultCompactor.getStructuredFailure(writtenOutput)) return written
+      signal?.throwIfAborted()
+      const pasteParameters: Record<string, unknown> = { ...typeParameters, keys: [COMPUTER_USE_SELECT_ALL_KEYS[0], 'v'] }
+      delete pasteParameters['text']
+      delete pasteParameters['delay_ms']
+      return driver.callTool('hotkey', JSON.stringify(pasteParameters))
+    }
+    return driver.callTool('type_text', JSON.stringify(typeParameters))
+  }
+
+  private shouldRestoreSession(
+    result: CuaToolResult
+  ): boolean {
+    const structuredResult =
+      parseJsonRecord(result.structuredJson) || parseJsonRecord(result.rawJson)
+    const refusal = asRecord(structuredResult?.['refusal'])
+    return (
+      result.errorCode === CUA_SESSION_ENDED_ERROR_CODE ||
+      refusal?.['code'] === CUA_SESSION_ENDED_ERROR_CODE ||
+      structuredResult?.['code'] === CUA_SESSION_ENDED_ERROR_CODE
+    )
+  }
+
+  private mapCoordinatesToSource(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>,
+    runtime: ManagedComputerUseRuntime
+  ): Record<string, unknown> {
+    const fields = COMPUTER_USE_COORDINATE_FIELDS[action]
+    if (!fields) {
+      return parameters
+    }
+
+    const transform = this.visualTransforms.get(
+      this.getVisualTransformKey(input, parameters)
+    )
+    if (!transform) {
+      if (fields.some((field) => typeof parameters[field] === 'number')) {
+        throw new Error('These window coordinates have no matching screenshot. If you observed a desktop image, locate the control in that image and use its desktop pixels with target={kind:"desktop",display_id:"primary"}, without pid/window_id. Otherwise capture the window or use a current element token. A failed window capture does not prevent copying through the visible desktop; do not convert desktop pixels into guessed window coordinates.')
+      }
+      return parameters
+    }
+
+    const mappedParameters = { ...parameters }
+    // Crop padding belongs to the native driver, not to Leon's image scaler.
+    // Never let model-supplied flags reinterpret a full-window observation.
+    delete mappedParameters['from_zoom']
+    const hasPixels = fields.some((field) => typeof parameters[field] === 'number')
+    if (transform.fromZoom && hasPixels) {
+      const nativeAction = action === 'type_text' ? 'click' : action
+      if (!runtime.zoomCapableActions.has(nativeAction)) {
+        throw new Error(`${action} cannot use zoom coordinates. Take a fresh full-window screenshot before this action.`)
+      }
+      mappedParameters['from_zoom'] = true
+    }
+    for (const field of fields) {
+      const value = mappedParameters[field]
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        continue
+      }
+
+      const axis = field.includes('x') ? 'x' : 'y'
+      const size = transform.model[axis === 'x' ? 'width' : 'height']
+      // Clamping a point outside the observed image can click a different
+      // control. Menu-bar actions, for example, need a desktop observation.
+      if (value < 0 || value >= size) {
+        throw new Error(`Coordinate ${field}=${value} is outside this screenshot (0..${size - 1}). Observe the intended target; use a desktop screenshot and desktop target for controls outside the window.`)
+      }
+
+      mappedParameters[field] = mapComputerUseCoordinateToSource(
+        value,
+        field.includes('x') ? 'x' : 'y',
+        transform
+      ) + (transform.sourceOffset?.[axis] ?? 0)
+    }
+
+    return mappedParameters
+  }
+
+  private rememberVisualTransform(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>,
+    transform: ComputerUseImageTransform | null
+  ): void {
+    if (action !== 'get_window_state' && action !== 'get_desktop_state' && action !== 'zoom') return
+    if (!transform) {
+      // A new tree without an image cannot validate an older image's geometry.
+      this.visualTransforms.delete(this.getVisualTransformKey(input, parameters))
+      return
+    }
+
+    this.rememberVisualState(
+      this.visualTransforms,
+      this.getVisualTransformKey(input, parameters),
+      transform
+    )
+  }
+
+  private rememberVisualStateId(
+    input: ToolExecutionContext,
+    action: string,
+    parameters: Record<string, unknown>,
+    visualStateId: string | null
+  ): void {
+    if (
+      !visualStateId ||
+      (action !== 'get_window_state' && action !== 'get_desktop_state')
+    ) {
+      return
+    }
+    this.rememberVisualState(
+      this.visualStateIds,
+      this.getVisualTransformKey(input, parameters),
+      visualStateId
+    )
+  }
+
+  private rememberVisualState<T>(
+    store: Map<string, T>,
+    key: string,
+    value: T
+  ): void {
+    store.delete(key)
+    store.set(key, value)
+
+    while (store.size > COMPUTER_USE_VISUAL_STATE_LIMIT) {
+      const oldestKey = store.keys().next().value
+      if (oldestKey === undefined) {
+        break
+      }
+      store.delete(oldestKey)
+    }
+  }
+
+  private getVisualTransformKey(
+    input: ToolExecutionContext,
+    parameters: Record<string, unknown>
+  ): string {
+    const target = asRecord(parameters['target'])
+    const sessionKey = `${input.profileName}:${input.conversationSessionId || 'unscoped'}`
+    if (parameters['scope'] === 'desktop' || target?.['kind'] === 'desktop') {
+      return `${sessionKey}:desktop`
+    }
+
+    const windowId = parameters['window_id'] ?? target?.['window_id']
+    const pid = parameters['pid'] ?? target?.['pid']
+    return typeof windowId === 'number'
+      ? `${sessionKey}:window:${pid}:${windowId}`
+      : `${sessionKey}:desktop`
+  }
+
+  /**
+   * A rejected capture cannot justify reusing older coordinates or hashes.
+   */
+  private forgetVisualState(
+    input: ToolExecutionContext,
+    parameters: Record<string, unknown>
+  ): void {
+    const key = this.getVisualTransformKey(input, parameters)
+    this.visualTransforms.delete(key)
+    this.visualStateIds.delete(key)
+  }
+
+  private boundWindowObservation(output: Record<string, unknown>): Record<string, unknown> {
+    const field = asRecord(output['post_action_state'])?.['elements']
+      ? 'post_action_state' : 'result'
+    const result = asRecord(output[field])
+    if (!result || !Array.isArray(result['elements'])) return output
+    const elements = result['elements']
+    const bounded = {
+      ...result,
+      elements: [] as unknown[],
+      returned_element_count: 0,
+      omitted_element_count: elements.length,
+      elements_complete: false,
+      hint: 'Use current window tokens. Query omitted controls; increase walk limits only for matching truncation reasons. For missing exact text, the next extraction step is Copy; use OCR only if Copy fails.'
+    }
+    // Include paths, metadata and envelope in the budget, not just AX elements.
+    // Reserve the worst-case counter width so counters cannot overflow it.
+    const budgetBase = { ...bounded, returned_element_count: elements.length }
+    let remaining = COMPUTER_USE_MODEL_OUTPUT_MAX_CHARS -
+      JSON.stringify({ ...output, [field]: budgetBase }).length
+    for (const element of elements) {
+      const cost = JSON.stringify(element).length + 1
+      if (cost > remaining) continue
+      bounded.elements.push(element)
+      remaining -= cost
+    }
+    const omitted = elements.length - bounded.elements.length
+    bounded.returned_element_count = bounded.elements.length
+    bounded.omitted_element_count = omitted + Number(result['omitted_element_count'] || 0)
+    bounded.elements_complete = omitted === 0 && result['elements_complete'] !== false
+    return { ...output, [field]: bounded }
+  }
+
+  private describeModelCoordinateSpace(
+    result: Record<string, unknown>,
+    transform: ComputerUseImageTransform | null,
+    setOfMark: ComputerUseSetOfMarkAnnotation[] = []
+  ): Record<string, unknown> {
+    const bounds = asRecord(result['window_bounds'])
+    const marks = new Map(setOfMark.map(({ key, mark }) => [key, mark]))
+    const elements = Array.isArray(result['elements'])
+      ? result['elements'].map((value: unknown) => {
+          const element = asRecord(value)
+          if (!element) return value
+          const { screen_frame: screenFrame, ...compact } = element
+          const key = getComputerUseSetOfMarkKey(element)
+          const mark = key ? marks.get(key) : undefined
+          if (mark !== undefined) {
+            compact['som_mark'] = mark
+          }
+          const frame = asRecord(screenFrame)
+          if (!transform || !bounds || !frame) return compact
+          const x = Number(frame['x']) + Number(frame['w']) / 2 - Number(bounds['x'])
+          const y = Number(frame['y']) + Number(frame['h']) / 2 - Number(bounds['y'])
+          const width = Number(bounds['width'])
+          const height = Number(bounds['height'])
+          if (
+            ![x, y, width, height].every(Number.isFinite) ||
+            Number(frame['w']) <= 1 || Number(frame['h']) <= 1 ||
+            width <= 0 || height <= 0 ||
+            x < 0 || y < 0 || x >= width || y >= height
+          ) return compact
+          return {
+            ...compact,
+            pixel_center: {
+              x: Math.round(x / width * (transform.model.width - 1)),
+              y: Math.round(y / height * (transform.model.height - 1))
+            },
+            pixel_bounds: {
+              x: Math.round(Math.max(0, x - Number(frame['w']) / 2) / width * (transform.model.width - 1)),
+              y: Math.round(Math.max(0, y - Number(frame['h']) / 2) / height * (transform.model.height - 1)),
+              width: Math.round((Math.min(width, x + Number(frame['w']) / 2) - Math.max(0, x - Number(frame['w']) / 2)) / width * (transform.model.width - 1)),
+              height: Math.round((Math.min(height, y + Number(frame['h']) / 2) - Math.max(0, y - Number(frame['h']) / 2)) / height * (transform.model.height - 1))
+            }
+          }
+        })
+      : undefined
+
+    const observation = {
+      ...result,
+      ...(elements ? {
+        elements,
+        hint: [
+          result['hint'],
+          setOfMark.length > 0
+            ? 'Numbered labels in the attached image match elements[].som_mark.'
+            : '',
+          'pixel_center uses the attached image\'s pixels; use it if AX activation has no effect. Raw log frames are not click coordinates.'
+        ].filter(Boolean).join(' ')
+      } : {})
+    }
+    if (!transform) return observation
+
+    return {
+      ...observation,
+      screenshot_width: transform.model.width,
+      screenshot_height: transform.model.height,
+      source_screenshot_width: transform.source.width,
+      source_screenshot_height: transform.source.height,
+      coordinate_space: 'attached_model_image',
+      image_kind: transform.fromZoom ? 'zoom_crop' : bounds ? 'full_window' : 'desktop',
+      ...(!transform.fromZoom && !bounds ? {
+        capture_target: { kind: 'desktop', display_id: 'primary' },
+        text_extraction_hint: 'Use this desktop image to locate the source, not to transcribe exact text or URLs. Next inspect accessibility with get_window_state(include_screenshot=false), then if the text is missing right-click the source using these desktop pixels and target={kind:"desktop",display_id:"primary"}; inspect the menu and use copy_text on Copy. A failed window capture does not prevent this desktop Copy path. OCR is the fallback after accessibility and copying fail, not the next step after this screenshot.'
+      } : {}),
+      ...(transform.fromZoom ? {
+        zoomed: true,
+        zoom_hint: 'This is a window crop. When present, yellow x/y guides label actual crop pixels, not controls. Locate the target center against these guides before clicking; do not guess from the earlier image. Pass crop pixels directly with the same pid/window_id, including inside copy_text. Do not calculate scale/offset or convert to window coordinates; Leon already maps the crop. For unsupported pixel actions or another zoom, first get a full-window screenshot.'
+      } : {}),
+      coordinate_hint: `Use only this attached image's pixels: x=0..${transform.model.width - 1}, y=0..${transform.model.height - 1}. Use current elements or pixel_center; never source dimensions, old images or normalized coordinates.`,
+      // Ground uncertain positions before delivery rather than relying on
+      // post-action no-op detection to correct a guessed click.
+      ...(!transform.fromZoom && bounds ? {
+        grounding_hint: 'Locate controls in this image; layout changes invalidate old positions. Re-locate ineffective typing before retrying. Use zoom for small controls, not as the default text-extraction step; pass crop pixels with capture_target directly without conversion.'
+      } : {})
+    }
+  }
+
+  private async captureStateAfterAction(
+    runtime: ManagedComputerUseRuntime,
+    input: ToolExecutionContext,
+    actionParameters: Record<string, unknown>,
+    action: string
+  ): Promise<CapturedComputerUseState | null> {
+    const target = asRecord(actionParameters['target'])
+    const isDesktop =
+      action === 'invoke_menu' ||
+      actionParameters['scope'] === 'desktop' || target?.['kind'] === 'desktop'
+    const pid = actionParameters['pid'] ?? target?.['pid']
+    const windowId = actionParameters['window_id'] ?? target?.['window_id']
+    const captureAction = isDesktop ? 'get_desktop_state' : 'get_window_state'
+    if (
+      !isDesktop &&
+      (typeof pid !== 'number' || typeof windowId !== 'number')
+    ) {
+      return null
+    }
+
+    input.onProgress?.({
+      source: 'log',
+      message: 'Capturing the resulting interface state.'
+    })
+    const session = actionParameters['session']
+    const captureParameters: Record<string, unknown> = isDesktop
+      ? {}
+      : this.applyObservationDefaults('get_window_state', {
+          pid,
+          window_id: windowId
+        })
+    if (
+      typeof session === 'string' &&
+      runtime.sessionAwareActions.has(captureAction)
+    ) {
+      captureParameters['session'] = session
+    }
+
+    const captureResult = await this.callAction(
+      runtime.driver,
+      input,
+      captureAction,
+      captureParameters
+    )
+
+    const structuredResult =
+      parseJsonRecord(captureResult.structuredJson) ||
+      parseJsonRecord(captureResult.rawJson)
+    const failure = this.resultCompactor.getStructuredFailure(structuredResult)
+    if (hasCuaError(captureResult) || failure) {
+      const code = failure?.code || captureResult.errorCode || COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE
+      return this.failedCapture(input, captureParameters, code,
+        failure?.message || captureResult.text,
+        structuredResult?.['screenshot_frame_valid'] === false
+          ? { screenshot_error: structuredResult['screenshot_error'] }
+          : structuredResult || {})
+    }
+    if (action === 'bring_to_front' &&
+      (structuredResult?.['pid'] !== pid || structuredResult?.['window_id'] !== windowId)) {
+      return this.failedCapture(input, captureParameters, COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE,
+        'The capture did not identify the activated window. Observe the intended window before using its pixels.')
+    }
+    // A closed dialog can return stale AX elements with a successful envelope.
+    // Post-action evidence always needs a fresh frame; use the same recovery
+    // path as an explicit capture failure instead of reusing those elements.
+    if (structuredResult?.['screenshot_frame_valid'] === false || !captureResult.images.length) {
+      return this.failedCapture(input, captureParameters,
+        COMPUTER_USE_CAPTURE_FAILED_ERROR_CODE,
+        'The resulting interface has no valid screenshot. Refresh the current target before using its pixels or element tokens.')
+    }
+    const compactedResult = structuredResult
+        ? this.resultCompactor.compact(input, captureAction, structuredResult)
+        : null
+    const persistedImages = await this.artifactStore.persistImages(
+      input,
+      captureAction,
+      structuredResult,
+      captureResult,
+      this.setOfMarkModeResolver(input)
+    )
+    this.rememberVisualTransform(
+      input,
+      captureAction,
+      captureParameters,
+      persistedImages.transform
+    )
+    this.rememberVisualStateId(
+      input,
+      captureAction,
+      captureParameters,
+      persistedImages.visualStateId
+    )
+    const observation = this.describeModelCoordinateSpace(
+      {
+        ...(compactedResult?.result || {
+          text: this.artifactStore.buildTextPreview(captureResult.text)
+        }),
+        ...(persistedImages.visualStateId
+          ? { visual_state_id: persistedImages.visualStateId }
+          : {})
+      },
+      persistedImages.transform,
+      persistedImages.setOfMark
+    )
+    if (isDesktop) {
+      // Native menus are composited outside a window capture on macOS.
+      // Label the new coordinate space so it cannot be used as window pixels.
+      observation['capture_target'] = { kind: 'desktop' }
+      observation['hint'] = 'Use target={kind:"desktop",display_id:"primary"} for these image pixels, not window coordinates. For a small menu row, use zoom(scope="desktop",purpose="act") first, then click its centre with copy_text if copying. A highlighted row alone does not prove execution.'
+    } else if (action === 'bring_to_front') {
+      observation['capture_target'] = { kind: 'window', pid, window_id: windowId }
+    }
+    // Post-action captures are tutorial evidence too; bind annotation geometry
+    // to their own screenshot rather than the pre-action snapshot.
+    await this.artifactStore.persistCaptureMetadata(persistedImages, observation)
+    return {
+      result: observation,
+      artifacts: persistedImages.artifacts,
+      modelFiles: persistedImages.modelFiles,
+      visualStateId: persistedImages.visualStateId
+    }
+  }
+
+  /**
+   * Retains capture failures as evidence without reclassifying delivered input.
+   */
+  private failedCapture(
+    input: ToolExecutionContext,
+    parameters: Record<string, unknown>,
+    code: string,
+    message: string,
+    result: Record<string, unknown> = {}
+  ): CapturedComputerUseState {
+    this.forgetVisualState(input, parameters)
+    return {
+      result: {
+        ...result, success: false, error_code: code, message,
+        recovery: this.getActionRecovery(result, parameters, code)
+      },
+      artifacts: [], modelFiles: [], visualStateId: null
+    }
+  }
+
+  private getSuccessMessage(result: Record<string, unknown>): string {
+    if (isComputerUseEffectUncertain(result['effect'])) {
+      return 'Input was delivered, but its intended effect is unverified. Observe the target before deciding whether to retry.'
+    }
+    return 'Computer-use action completed.'
+  }
+
+  private failure(message: string): ToolRuntimeResult {
+    return {
+      success: false,
+      message,
+      output: {
+        success: false,
+        error: message
+      }
+    }
+  }
+}
